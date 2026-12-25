@@ -11,12 +11,20 @@ export function normalizeResponse(raw, dates) {
   if(!CHANNELS.includes(r.channel)) throw Error('当選枠が不正です');
   return r;
 }
+// A venue is identified by its name only. Rendering pitches are internal,
+ // not measured properties of the real concert hall.
 export function normalizeVenue(raw){
-  const v={name:String(raw.name??'').trim().slice(0,100),width:Number(raw.width),depth:Number(raw.depth),columns:Number(raw.columns),gap:Number(raw.gap),rowGap:Number(raw.rowGap),seatWidth:Number(raw.seatWidth),rowPitch:Number(raw.rowPitch),front:Number(raw.front)};
-  if(!v.name)throw Error('会場名を入力してください');
-  for(const [k,a,b] of [['width',5,300],['depth',5,300],['columns',1,30],['gap',0,20],['rowGap',0,20],['seatWidth',.2,2],['rowPitch',.3,3],['front',0,100]]) if(!Number.isFinite(v[k])||v[k]<a||v[k]>b)throw Error('会場設定に範囲外の数値があります');
-  if(!Number.isInteger(v.columns)||v.front>=v.depth) throw Error('ブロック数や前方余白を確認してください');
-  return v;
+  const name=String(raw?.name??'').trim().slice(0,100);
+  if(!name)throw Error('会場名を入力してください');
+  return {name};
+}
+export function drawingMetrics(raw={}){
+  const value=(k,fallback,min,max,integer=false)=>{
+    const n=raw[k];return typeof n==='number'&&Number.isFinite(n)&&n>=min&&n<=max&&(!integer||Number.isInteger(n))?n:fallback;
+  };
+  // Retain legacy manual spacing so saved block and stage positions keep their meaning.
+  // Width/depth from legacy venue data are deliberately not used.
+  return {name:raw.name||'',id:raw.id,columns:value('columns',10,1,999,true),gap:value('gap',1,0,20),rowGap:value('rowGap',1,0,20),seatWidth:value('seatWidth',.5,.2,2),rowPitch:value('rowPitch',.8,.3,3),front:value('front',5,0,100)};
 }
 const parts=s=>{const m=s.match(/^([A-Z]+)(\d+)?$/);return [m?.[1]??s,Number(m?.[2]??0)]};
 export const compareBlocks=(a,b)=>{const [x,i]=parts(a),[y,j]=parts(b);return x.length-y.length||x.localeCompare(y)||i-j;};
@@ -34,7 +42,7 @@ export function normalizeGrid(raw={}){
     grid[k]=n;
   }
   if(raw.leftMargin!==undefined&&raw.leftMargin!==null&&raw.leftMargin!==''){
-    const n=Number(raw.leftMargin);if(!Number.isFinite(n)||n<0||n>300)throw Error('左側余白は0〜300mで指定してください');grid.leftMargin=n;
+    const n=Number(raw.leftMargin);if(!Number.isFinite(n)||n<0||n>300)throw Error('左側余白は0〜300の表示単位で指定してください');grid.leftMargin=n;
   }
   return grid;
 }
@@ -111,6 +119,17 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
   const overflow=width>venue.width+.001||height>venue.depth+.001||blocks.some(b=>b.x<0||b.y<0||b.x+b.w>venue.width+.001||b.y+b.h>venue.depth+.001);
   return {blocks,slots,sections,effective,numbered:mode==='numbered',mixed,mismatch,overflow,expanded,sparseGuides,totalSlots,width,height,basicRows,basicSeats,slotW,slotH};
 }
+// Logical drawing envelope: only response positions, block settings and
+// overrides determine its extent. Old stage shapes are intentionally ignored.
+export function autoLayout(responses, rawVenue, overrides={}, config={}){
+  const metrics=drawingMetrics(rawVenue);
+  const layout=layoutBlocks(responses,metrics,overrides,config);
+  const contentWidth=layout.blocks.reduce((n,b)=>Math.max(n,b.x+b.w),layout.width||0);
+  const contentDepth=layout.blocks.reduce((n,b)=>Math.max(n,b.y+b.h),layout.height||0);
+  const hasGrid=layout.sections.length>0;
+  const venue={...metrics,width:Math.max(hasGrid?12:20,contentWidth)+1,depth:Math.max(hasGrid?12:16,contentDepth)+1};
+  return {venue,layout};
+}
 export const seatKey=r=>r.block+'|'+r.row+'|'+r.seat;
 export const responseKey=r=>r.date+'|'+seatKey(r);
 export function mergeSeats(responses){
@@ -121,20 +140,6 @@ export function mergeSeats(responses){
 export function seatRects(responses, layout, venue){
   const map=new Map(layout.blocks.map(b=>[b.name,b]));
   return mergeSeats(responses).flatMap(s=>{const b=map.get(s.block);return b?[{...s,x:b.x+(s.seat-1)*venue.seatWidth,y:b.y+(s.row-1)*venue.rowPitch,w:venue.seatWidth,h:venue.rowPitch}]:[];});
-}
-// Empty-area candidates only. Unreported positions are not rendered or filled.
-export function predictEmptyAreas(rects, venue){
-  if(rects.length<5)return [];
-  const cols=Math.min(80,Math.max(10,Math.ceil(venue.width/1.25))), rows=Math.min(80,Math.max(10,Math.ceil(venue.depth/1.25)));
-  const cw=venue.width/cols,ch=venue.depth/rows,grid=Array.from({length:rows},()=>Array(cols).fill(false));
-  for(const r of rects){for(let j=Math.max(0,Math.floor(r.y/ch));j<Math.min(rows,Math.ceil((r.y+r.h)/ch));j++)for(let i=Math.max(0,Math.floor(r.x/cw));i<Math.min(cols,Math.ceil((r.x+r.w)/cw));i++)grid[j][i]=true;}
-  const candidates=[];let heights=Array(cols).fill(0);
-  for(let y=0;y<rows;y++){
-    heights=heights.map((h,i)=>grid[y][i]?0:h+1);
-    for(let i=0;i<cols;i++){let h=Infinity;for(let j=i;j<cols;j++){h=Math.min(h,heights[j]);if(h===0)break;const w=(j-i+1)*cw,d=h*ch;if(w>=3&&d>=2&&w*d>=10){const x=i*cw,top=(y-h+1)*ch;const score=w*d*(top<venue.depth*.25?1.25:1);candidates.push({x,y:top,w,h:d,score});}}}
-  }
-  const best=[];for(const a of candidates.sort((a,b)=>b.score-a.score)){if(best.some(b=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y))continue;best.push({...a,id:uid(),rotation:0,label:'空白候補 '+(best.length+1),type:'candidate'});if(best.length===3)break;}
-  return best;
 }
 export function parseCSV(text){
   text=text.replace(/^\uFEFF/,'');const rows=[];let line=[],field='',quoted=false;

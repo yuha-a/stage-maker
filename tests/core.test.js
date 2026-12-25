@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeResponse,normalizeVenue,layoutBlocks,mergeSeats,seatRects,parseCSV,toCSV,predictEmptyAreas} from '../public/core.js';
-const venue=normalizeVenue({name:'TEST',width:50,depth:40,columns:2,gap:2,rowGap:2,seatWidth:.5,rowPitch:1,front:4});
+import {normalizeResponse,normalizeVenue,layoutBlocks,mergeSeats,seatRects,parseCSV,toCSV,autoLayout,drawingMetrics} from '../public/core.js';
+const venue={...drawingMetrics(normalizeVenue({name:'TEST'})),width:50,depth:40,columns:2,gap:2,rowGap:2,seatWidth:.5,rowPitch:1,front:4};
 const date='2027-01-01',dates=[date,'2027-01-02'];const r=(block,row,seat,channel='',d=date)=>({date:d,block,row,seat,channel});
 test('normalized response and validation',()=>{assert.equal(normalizeResponse(r('ａ１',1,5),dates).block,'A1');assert.throws(()=>normalizeResponse(r('A0',1,5),dates));assert.throws(()=>normalizeResponse(r('A1',0,5),dates));assert.throws(()=>normalizeResponse(r('A1',1,999),dates));assert.throws(()=>normalizeResponse(r('A1',1,1,'invalid'),dates));});
 test('sparse seats are not filled; same-day and cross-day duplicates collapse in map',()=>{let rs=[r('A1',1,1),r('A1',1,2),r('A1',1,5),r('A1',1,5,'FC1次',dates[1])];let l=layoutBlocks(rs,venue);let rects=seatRects(rs,l,venue);assert.equal(rects.length,3);assert.equal(rects[2].x-rects[0].x,4*venue.seatWidth);assert.equal(rects[2].count,2);assert.equal(l.blocks[0].seats,5);assert.equal(rects[2].color,'#45566e');});
 test('A-Z rows wrap at configured count, numbered rows grouped and numeric sort',()=>{let l=layoutBlocks([r('C',1,1),r('A',1,1),r('B',1,1)],venue);assert.equal(l.blocks[0].name,'A');assert.equal(l.blocks[1].y,l.blocks[0].y);assert.ok(l.blocks[2].y>l.blocks[1].y);l=layoutBlocks([r('A10',1,1),r('B1',1,1),r('A2',1,1)],venue);assert.deepEqual(l.blocks.map(b=>b.name),['A2','A10','B1']);assert.equal(l.blocks[0].y,l.blocks[1].y);assert.ok(l.blocks[2].y>l.blocks[1].y);});
 test('overrides cannot erase an observed seat',()=>{let l=layoutBlocks([r('A',3,8)],venue,{A:{rows:2,seats:4,x:2,y:3}});assert.equal(l.blocks[0].rows,3);assert.equal(l.blocks[0].seats,8);assert.equal(l.blocks[0].x,2);});
 test('CSV BOM, quoted fields, validation and round trip',()=>{const data=[r('A1',1,1,'FC1次')];assert.deepEqual(normalizeResponse(parseCSV(toCSV(data))[0].data,dates),data[0]);assert.equal(parseCSV('参加日,ブロック,列,番号,当選枠\n2027-01-01,A,1,2,')[0].data.block,'A');assert.throws(()=>parseCSV('foo\n1'));});
-test('empty-area heuristic returns only candidates and no fabricated seats',()=>{const rs=Array.from({length:8},(_,i)=>r('A1',1,i+1));const rects=seatRects(rs,layoutBlocks(rs,venue),venue);const cs=predictEmptyAreas(rects,venue);assert.ok(cs.length<=3);assert.ok(cs.length>0);for(const c of cs){assert.equal(c.type,'candidate');assert.ok(c.x>=0&&c.y>=0&&c.x+c.w<=venue.width+.001&&c.y+c.h<=venue.depth+.001);for(const s of rects)assert.ok(c.x+c.w<=s.x+.0001||s.x+s.w<=c.x+.0001||c.y+c.h<=s.y+.0001||s.y+s.h<=c.y+.0001);}});
 
 test('numbered grid keeps missing blocks and missing letter rows in their absolute positions',()=>{
   const li=layoutBlocks([r('A1',1,1),r('A3',1,5),r('C3',15,12)],venue);
@@ -48,4 +47,34 @@ test('very large grid avoids generating millions of unobserved slots',()=>{
 test('mixed naming formats are kept separate, not overlaid',()=>{
   const li=layoutBlocks([r('A',1,1),r('A1',1,1)],venue);
   assert.equal(li.mixed,true);assert.equal(li.mismatch,true);assert.ok(li.blocks.find(b=>b.name==='A').y>li.blocks.find(b=>b.name==='A1').y);
+});
+
+test('venue registration only requires a nonempty name; no dimensions are stored',()=>{
+  assert.deepEqual(normalizeVenue({name:' Kアリーナ横浜 '}),{name:'Kアリーナ横浜'});
+  assert.deepEqual(normalizeVenue({name:'会場',width:50,depth:60}),{name:'会場'});
+  assert.throws(()=>normalizeVenue({name:' '}));
+});
+test('automatic extent ignores legacy venue dimensions and covers all observed and missing block positions',()=>{
+  const rs=[r('A1',1,1),r('A3',15,12),r('F19',7,2)];
+  const a=autoLayout(rs,{name:'会場',width:5,depth:5});
+  const b=autoLayout(rs,{name:'会場'});
+  assert.equal(a.venue.width,b.venue.width);assert.equal(a.venue.depth,b.venue.depth);
+  assert.equal(a.layout.effective.blockCols,19);assert.equal(a.layout.effective.blockRows,6);
+  assert.equal(a.layout.overflow,false);assert.equal(a.layout.slots.find(x=>x.name==='A2').observed,false);
+  const rects=seatRects(rs,a.layout,a.venue);assert.equal(rects.length,3);
+  for(const x of rects){assert.ok(x.x+x.w<=a.venue.width);assert.ok(x.y+x.h<=a.venue.depth);}
+});
+test('empty venue and manual grid render without dimensions; legacy stage overlays never expand the canvas',()=>{
+  const empty=autoLayout([],{name:'会場'});assert.ok(empty.venue.width>0&&empty.venue.depth>0);assert.equal(empty.layout.blocks.length,0);
+  const grid={mode:'numbered',blockRows:6,blockCols:19,seatRows:15,seatCols:12};
+  const planned=autoLayout([],{name:'会場'},{},grid);assert.equal(planned.layout.slots.length,114);assert.equal(planned.layout.blocks.length,0);
+  const shape={x:500,y:200,w:20,h:10,rotation:0};
+  const legacy=autoLayout([],{name:'会場'},{},grid,[shape]);
+  assert.deepEqual(legacy,planned);
+});
+test('legacy spacing and manually saved block positions remain usable without physical floor dimensions',()=>{
+  const legacy={name:'会場',width:80,depth:65,columns:9,gap:2,rowGap:3,seatWidth:.6,rowPitch:.9,front:7};
+  const g=autoLayout([r('A1',3,4)],legacy,{A1:{x:15,y:12,rows:5,seats:8}});
+  const b=g.layout.blocks[0];assert.equal(b.x,15);assert.equal(b.y,12);assert.equal(b.w,8*.6);assert.equal(g.venue.gap,2);
+  assert.equal(seatRects([r('A1',3,4)],g.layout,g.venue).length,1);
 });

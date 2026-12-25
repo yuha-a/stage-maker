@@ -1,7 +1,7 @@
-import * as configModule from './firebase-config.js?v=0.1.3';
+import * as configModule from './firebase-config.js?v=0.1.5';
 const firebaseConfig=configModule.firebaseConfig||{};
 const appCheckSiteKey=configModule.appCheckSiteKey||'';
-import {uid} from './core.js?v=0.1.3';
+import {uid} from './core.js?v=0.1.5';
 const KEY='diamond-stage-v010-local';
 const required=['apiKey','authDomain','projectId','appId'];
 const missing=required.filter(k=>typeof firebaseConfig[k]!=='string'||!firebaseConfig[k].trim());
@@ -15,7 +15,7 @@ const wait=()=>Promise.resolve();
 export function sample(){
   const venue={id:'sample-venue',name:'サンプルアリーナ（架空）',width:52,depth:43,columns:6,gap:2.4,rowGap:2.1,seatWidth:.53,rowPitch:.82,front:7};
   const dates=['2027-01-09','2027-01-10'];
-  const event={id:'sample-event',artist:'DEMO ARTIST',title:'DIAMOND LIVE 2027',venueId:venue.id,dates,formOpen:true,grid:{mode:"numbered",blockRows:4,blockCols:6,seatRows:8,seatCols:11,leftMargin:2.51},overrides:{},shapes:[{id:'stage-a',type:'main',label:'メインステージ（仮）',x:10,y:1,w:32,h:4,rotation:0}]};
+  const event={id:'sample-event',artist:'DEMO ARTIST',title:'DIAMOND LIVE 2027',venueId:venue.id,dates,formOpen:true,grid:{mode:"numbered",blockRows:4,blockCols:6,seatRows:8,seatCols:11,leftMargin:2.51},overrides:{}};
   const responses=[];const channels=['FC1次','FC2次','カラモバ1次','カラモバ2次',''];
   for(let b=0;b<4;b++)for(let c=1;c<=6;c++){
     if((b===1||b===2)&&(c===3||c===4))continue;
