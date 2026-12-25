@@ -35,3 +35,12 @@
 .nudge-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
 .map-area.editing svg{touch-action:none}
 .map-area.editing.panning svg,.map-area.editing.panning svg [data-block],.map-area.editing.panning svg [data-block] *{touch-action:pan-x pan-y;cursor:auto}
+
+/* StageMaker v0.1.7: searchable concert picker, including mobile. */
+.concert-picker{display:flex;flex-direction:column;gap:7px;min-width:0}
+.concert-picker input,.concert-picker select{width:100%;min-width:0;box-sizing:border-box;font-size:13px}
+.concert-picker select{padding-right:24px;text-overflow:ellipsis}
+.concert-picker .caption{margin:0}
+.selected-concert{padding:10px 11px;background:#f4f6fc;border:1px solid #e2e7f1;border-radius:8px;display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere;color:#405575;font-size:12px}
+.selected-concert b{color:#2f425f;font-size:13px}.selected-concert small{color:var(--muted);font-size:11px}
+.danger-zone{border-color:#e9d1d7}.danger-zone .panel-header h2{color:#a04357}

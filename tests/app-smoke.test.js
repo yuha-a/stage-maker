@@ -10,15 +10,19 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   const venue={id:'v',name:'架空テスト会場'};
   const e={id:'t',artist:'TEST',title:'テスト公演',venueId:'v',dates,formOpen:true,grid:{mode:'numbered',blockRows:6,blockCols:19,seatRows:15,seatCols:12},overrides:{},shapes:[{id:'shape1',type:'main',label:'仮ステージ',x:10,y:1,w:10,h:2,rotation:0}]};
   const rs=[{id:'r1',date:dates[0],block:'A1',row:1,seat:1,channel:'FC1次'},{id:'r2',date:dates[0],block:'A1',row:1,seat:5,channel:'FC2次'},{id:'r3',date:dates[1],block:'B3',row:15,seat:12,channel:''},{id:'r4',date:dates[1],block:'C19',row:1,seat:1,channel:'カラモバ1次'}];
-  const data=new Map([['diamond-stage-v010-local',JSON.stringify({venues:[venue],events:[e],responses:{t:rs}})]]);
+  const venue2={id:'v2',name:'別会場Kアリーナ'};
+  const other={id:'other',artist:'SECOND',title:'別コンサート',venueId:'v2',dates:['2026-12-01'],formOpen:true,overrides:{}};
+  const rs2=[{id:'other-r1',date:'2026-12-01',block:'E',row:1,seat:1,channel:''},{id:'other-r2',date:'2026-12-01',block:'W',row:1,seat:1,channel:''}];
+  const data=new Map([['diamond-stage-v010-local',JSON.stringify({venues:[venue,venue2],events:[e,other],responses:{t:rs,other:rs2}})]]);
   globalThis.localStorage={getItem:k=>data.get(k)||null,setItem:(k,v)=>data.set(k,String(v))};
   globalThis.location={href:'https://example.github.io/diamond-stage/'};
   const mock=()=>({innerHTML:'',textContent:'',classList:{add(){},remove(){}}});
-  const app=mock(),modal={...mock(),open:false,showModal(){this.open=true;}},body=mock(),toast=mock(),listeners={},form={};
+  const app=mock(),modal={...mock(),open:false,showModal(){this.open=true;},close(){this.open=false;}},body=mock(),toast=mock(),listeners={},form={};
+  const eventSelect=mock(),eventCount=mock();
   const svgListeners={},groups=['A1','B3','C19'].map(block=>({dataset:{block},attrs:{},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}}));
   const svg={addEventListener(k,fn){svgListeners[k]=fn;},getScreenCTM(){return {inverse(){return {};}};},createSVGPoint(){return {matrixTransform(){return {x:this.x,y:this.y};}};},querySelectorAll(){return groups;},setPointerCapture(){},hasPointerCapture(){return true;},releasePointerCapture(){}};
   globalThis.confirm=()=>true;
-  globalThis.document={querySelector(s){return {'#app':app,'#modal':modal,'#modal-body':body,'#toast':toast,'#modal-form':form,'#seatmap':svg}[s]||null;},addEventListener(k,fn){listeners[k]=fn;}};
+  globalThis.document={querySelector(s){return {'#app':app,'#modal':modal,'#modal-body':body,'#toast':toast,'#modal-form':form,'#seatmap':svg,'#event-select':eventSelect,'#event-count':eventCount}[s]||null;},addEventListener(k,fn){listeners[k]=fn;}};
   // Never load the developer's configured Firebase project during a smoke test.
   const temp=await mkdtemp(join(tmpdir(),'diamond-stage-smoke-'));
   try {
@@ -30,6 +34,19 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   for(let tries=0;tries<20&&!app.innerHTML.includes('seatmap');tries++)await new Promise(r=>setTimeout(r,5));
   assert.match(app.innerHTML,/id="seatmap"/,app.innerHTML.slice(0,200));
   const initial=app.innerHTML;
+  assert.match(initial,/<strong>StageMaker<\/strong>/);
+  assert.match(initial,/id="event-select"/);
+  assert.match(initial,/id="event-search"/);
+  assert.match(initial,/別コンサート \/ 別会場Kアリーナ/);
+  assert.doesNotMatch(initial,/class="navlist"/);
+  listeners.input({target:{id:'event-search',value:'Kアリーナ'}});
+  assert.match(eventSelect.innerHTML,/<option value="other"[^>]*>別コンサート \/ 別会場Kアリーナ/);
+  assert.match(eventSelect.innerHTML,/選択中：テスト公演/);
+  assert.equal(eventCount.textContent,'1 / 2件');
+  listeners.input({target:{id:'event-search',value:'存在しない公演'}});
+  assert.match(eventSelect.innerHTML,/該当する公演はありません/);
+  assert.equal(eventCount.textContent,'0 / 2件');
+  listeners.input({target:{id:'event-search',value:''}});
   assert.doesNotMatch(initial,/data-slot="A2"/);
   assert.match(initial,/data-slot="B3" data-observed="true"/);
   assert.doesNotMatch(initial,/data-slot="F19"/);
@@ -44,7 +61,7 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   mode('seat');
   listeners.change({target:{id:'missing-guides-toggle',checked:true}});
   assert.match(app.innerHTML,/data-slot="A2" data-observed="false"/);
-  assert.match(app.innerHTML,/data-slot="F19" data-observed="false"/);
+  assert.doesNotMatch(app.innerHTML,/data-slot="F19"/);
   listeners.change({target:{id:'missing-guides-toggle',checked:false}});
   assert.doesNotMatch(app.innerHTML,/data-slot="A2"/);
 
@@ -107,4 +124,29 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   assert.doesNotMatch(body.innerHTML,/name="(?:width|depth|seatWidth|rowPitch|columns|gap|rowGap|front)"/);
   assert.match(app.innerHTML,/描画範囲自動/);
   assert.doesNotMatch(app.innerHTML,/data-action="(?:add-shape|predict)"/);
+  modal.close();
+  listeners.change({target:{id:'event-select',value:'other'}});
+  for(let i=0;i<20&&!app.innerHTML.includes('data-seat="W|1|1"');i++)await new Promise(r=>setTimeout(r,5));
+  assert.match(app.innerHTML,/data-seat="W\|1\|1"/);
+  assert.doesNotMatch(app.innerHTML,/data-slot="[A-D]"/);
+  act('tab',{tab:'settings'});
+  assert.match(app.innerHTML,/この公演を削除/);
+  const beforeDelete=persisted();let confirmText='';
+  globalThis.confirm=text=>{confirmText=text;return false;};
+  act('delete-event');assert.deepEqual(persisted(),beforeDelete);
+  assert.match(confirmText,/別コンサート/);assert.match(confirmText,/元に戻せません/);
+  globalThis.confirm=()=>true;
+  act('delete-event');
+  for(let i=0;i<30&&!app.innerHTML.includes('data-seat="A1|1|1"');i++)await new Promise(r=>setTimeout(r,5));
+  assert.match(app.innerHTML,/data-seat="A1\|1\|1"/);
+  const afterDelete=persisted();
+  assert.deepEqual(afterDelete.venues,beforeDelete.venues);
+  assert.deepEqual(afterDelete.events,beforeDelete.events.filter(e=>e.id==='t'));
+  assert.deepEqual(afterDelete.responses,{t:rs});
+  assert.doesNotMatch(app.innerHTML,/value="other"/);
+  // Last concert removal should render a usable empty state, not a broken map.
+  act('tab',{tab:'settings'});act('delete-event');
+  for(let i=0;i<30&&!app.innerHTML.includes('公演を登録しましょう');i++)await new Promise(r=>setTimeout(r,5));
+  assert.match(app.innerHTML,/公演を登録しましょう/);assert.equal(persisted().events.length,0);
+  assert.deepEqual(persisted().responses,{});assert.deepEqual(persisted().venues,beforeDelete.venues);
 });

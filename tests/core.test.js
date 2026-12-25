@@ -9,28 +9,29 @@ test('A-Z rows wrap at configured count, numbered rows grouped and numeric sort'
 test('overrides cannot erase an observed seat',()=>{let l=layoutBlocks([r('A',3,8)],venue,{A:{rows:2,seats:4,x:2,y:3}});assert.equal(l.blocks[0].rows,3);assert.equal(l.blocks[0].seats,8);assert.equal(l.blocks[0].x,2);});
 test('CSV BOM, quoted fields, validation and round trip',()=>{const data=[r('A1',1,1,'FC1次')];assert.deepEqual(normalizeResponse(parseCSV(toCSV(data))[0].data,dates),data[0]);assert.equal(parseCSV('参加日,ブロック,列,番号,当選枠\n2027-01-01,A,1,2,')[0].data.block,'A');assert.throws(()=>parseCSV('foo\n1'));});
 
-test('numbered grid keeps missing blocks and missing letter rows in their absolute positions',()=>{
+test('numbered grid keeps numeric gaps but compacts unused letter rows',()=>{
   const li=layoutBlocks([r('A1',1,1),r('A3',1,5),r('C3',15,12)],venue);
-  assert.equal(li.effective.blockRows,3);assert.equal(li.effective.blockCols,3);
+  assert.equal(li.effective.blockRows,2);assert.equal(li.effective.blockCols,3);
   assert.equal(li.basicRows,15);assert.equal(li.basicSeats,12);
   const a1=li.blocks.find(b=>b.name==='A1'),a3=li.blocks.find(b=>b.name==='A3'),c3=li.blocks.find(b=>b.name==='C3');
   assert.equal(a3.x-a1.x,2*(12*venue.seatWidth+venue.gap));
-  assert.equal(c3.y-a3.y,2*(15*venue.rowPitch+venue.rowGap));
+  assert.equal(c3.y-a3.y,15*venue.rowPitch+venue.rowGap);
   assert.equal(a1.w,a3.w);assert.equal(a1.h,c3.h);
-  assert.equal(li.slots.length,9);assert.equal(li.slots.find(b=>b.name==='A2').observed,false);assert.equal(li.slots.find(b=>b.name==='B3').observed,false);
+  assert.equal(li.slots.length,6);assert.equal(li.slots.find(b=>b.name==='A2').observed,false);assert.equal(li.slots.find(b=>b.name==='B3'),undefined);
   assert.equal(seatRects([r('A1',1,1),r('A3',1,5),r('C3',15,12)],li,venue).length,3);
 });
-test('letters-only grid preserves missing letters and row wrapping',()=>{
-  const li=layoutBlocks([r('A',1,1),r('D',2,2),r('F',1,1)],venue,{}, {mode:'letters',blockCols:3,blockRows:2,seatRows:4,seatCols:5});
-  assert.equal(li.blocks.find(b=>b.name==='D').gridRow,1);assert.equal(li.blocks.find(b=>b.name==='D').gridCol,0);
-  assert.equal(li.blocks.find(b=>b.name==='F').gridCol,2);assert.equal(li.slots.find(b=>b.name==='C').observed,false);
+test('letters-only grid skips missing letters and respects row wrapping',()=>{
+  const li=layoutBlocks([r('A',1,1),r('D',2,2),r('F',1,1),r('W',1,1)],venue,{}, {mode:'letters',blockCols:3,blockRows:2,seatRows:4,seatCols:5});
+  assert.equal(li.blocks.find(b=>b.name==='D').gridRow,0);assert.equal(li.blocks.find(b=>b.name==='D').gridCol,1);
+  assert.equal(li.blocks.find(b=>b.name==='F').gridCol,2);assert.equal(li.slots.find(b=>b.name==='C'),undefined);assert.equal(li.blocks.find(b=>b.name==='W').gridRow,1);
 });
-test('fixed block bounds and dimensions maintain position as additional answers arrive',()=>{
+test('fixed grid retains dimensions and manual coordinates when new letters arrive',()=>{
   const g={mode:'numbered',blockRows:6,blockCols:19,seatRows:15,seatCols:12,leftMargin:1};
-  const before=layoutBlocks([r('C7',1,1)],venue,{},g);
-  const after=layoutBlocks([r('C7',1,1),r('A2',3,5),r('F19',15,12)],venue,{},g);
+  const overrides={C7:{x:42,y:21,rotation:90}};
+  const before=layoutBlocks([r('C7',1,1)],venue,overrides,g);
+  const after=layoutBlocks([r('C7',1,1),r('A2',3,5),r('F19',15,12)],venue,overrides,g);
   for(const key of ['x','y','w','h'])assert.equal(before.blocks[0][key],after.blocks.find(b=>b.name==='C7')[key]);
-  assert.equal(after.slots.length,114);assert.equal(after.slots.find(b=>b.name==='B8').observed,false);
+  assert.equal(after.slots.length,57);assert.equal(after.slots.find(b=>b.name==='B8'),undefined);assert.equal(after.width,before.width);assert.equal(after.height,before.height);
 });
 test('fixed bounds expand rather than discard out-of-range actual seats',()=>{
   const li=layoutBlocks([r('C3',16,13)],venue,{}, {mode:'numbered',blockRows:1,blockCols:1,seatRows:15,seatCols:12});
@@ -42,7 +43,7 @@ test('manual block size and location remain adjustable without producing seat re
   const b=li.blocks.find(b=>b.name==='A1');assert.equal(b.rows,2);assert.equal(b.seats,2);assert.equal(b.x,3);assert.equal(b.y,4);assert.equal(seatRects(rs,li,venue).length,2);
 });
 test('very large grid avoids generating millions of unobserved slots',()=>{
-  const li=layoutBlocks([r('ZZZ999',1,1)],venue);assert.equal(li.sparseGuides,true);assert.equal(li.slots.length,1);assert.equal(li.blocks[0].gridRow,18277);assert.equal(li.blocks[0].gridCol,998);
+  const li=layoutBlocks([r('ZZZ999',1,1),r('A1',1,1)],venue);assert.equal(li.sparseGuides,true);assert.equal(li.slots.length,2);assert.equal(li.blocks[1].gridRow,1);assert.equal(li.blocks[1].gridCol,998);
 });
 test('mixed naming formats are kept separate, not overlaid',()=>{
   const li=layoutBlocks([r('A',1,1),r('A1',1,1)],venue);
@@ -59,7 +60,7 @@ test('automatic extent ignores legacy venue dimensions and covers all observed a
   const a=autoLayout(rs,{name:'会場',width:5,depth:5});
   const b=autoLayout(rs,{name:'会場'});
   assert.equal(a.venue.width,b.venue.width);assert.equal(a.venue.depth,b.venue.depth);
-  assert.equal(a.layout.effective.blockCols,19);assert.equal(a.layout.effective.blockRows,6);
+  assert.equal(a.layout.effective.blockCols,19);assert.equal(a.layout.effective.blockRows,2);
   assert.equal(a.layout.overflow,false);assert.equal(a.layout.slots.find(x=>x.name==='A2').observed,false);
   const rects=seatRects(rs,a.layout,a.venue);assert.equal(rects.length,3);
   for(const x of rects){assert.ok(x.x+x.w<=a.venue.width);assert.ok(x.y+x.h<=a.venue.depth);}
@@ -67,7 +68,7 @@ test('automatic extent ignores legacy venue dimensions and covers all observed a
 test('empty venue and manual grid render without dimensions; legacy stage overlays never expand the canvas',()=>{
   const empty=autoLayout([],{name:'会場'});assert.ok(empty.venue.width>0&&empty.venue.depth>0);assert.equal(empty.layout.blocks.length,0);
   const grid={mode:'numbered',blockRows:6,blockCols:19,seatRows:15,seatCols:12};
-  const planned=autoLayout([],{name:'会場'},{},grid);assert.equal(planned.layout.slots.length,114);assert.equal(planned.layout.blocks.length,0);
+  const planned=autoLayout([],{name:'会場'},{},grid);assert.equal(planned.layout.slots.length,0);assert.equal(planned.layout.effective.blockRows,6);assert.equal(planned.layout.effective.blockCols,19);assert.equal(planned.layout.blocks.length,0);
   const shape={x:500,y:200,w:20,h:10,rotation:0};
   const legacy=autoLayout([],{name:'会場'},{},grid,[shape]);
   assert.deepEqual(legacy,planned);
@@ -100,4 +101,26 @@ test('manual rotated extent includes rotated blocks beyond the original grid',()
   const a=autoLayout(rs,{name:'TEST'},{A1:{x:100,y:100,rotation:90}});
   const b=a.layout.blocks[0];assert.ok(a.venue.width>=b.x+b.displayW);assert.ok(a.venue.depth>=b.y+b.displayH);
   assert.equal(b.displayW,15*.8);assert.equal(b.displayH,12*.5);
+});
+
+test('E and W only are adjacent and do not enlarge the automatic grid',()=>{
+  const rs=[r('E',10,12),r('W',10,12)];
+  const actual=autoLayout(rs,{name:'Test'}),reference=autoLayout([r('A',10,12),r('B',10,12)],{name:'Test'});
+  assert.equal(actual.layout.effective.blockCols,2);assert.equal(actual.layout.effective.blockRows,1);
+  assert.equal(actual.layout.blocks[1].x-actual.layout.blocks[0].x,actual.layout.slotW+actual.venue.gap);
+  assert.equal(actual.venue.width,reference.venue.width);assert.equal(actual.venue.depth,reference.venue.depth);
+  assert.deepEqual(actual.layout.slots.map(b=>b.name),['E','W']);
+});
+test('E2 and W4 occupy two adjacent letter rows, retaining numeric gaps',()=>{
+  const actual=autoLayout([r('E2',1,2),r('W4',1,2)],{name:'Test'});
+  const [e,w]=actual.layout.blocks;
+  assert.equal(e.gridRow,0);assert.equal(w.gridRow,1);assert.equal(e.gridCol,1);assert.equal(w.gridCol,3);
+  assert.ok(Math.abs(w.y-e.y-(actual.layout.slotH+actual.venue.rowGap))<1e-9);
+  assert.equal(actual.layout.slots.length,8);assert.equal(actual.layout.slots.find(b=>b.name==='E1').observed,false);
+  assert.ok(actual.layout.slots.every(b=>/^[EW]/.test(b.name)));
+});
+test('multi-letter names compact in alphabetical spreadsheet order',()=>{
+  const li=layoutBlocks([r('ZZZ',1,1),r('AA',1,1),r('Z',1,1)],venue);
+  assert.deepEqual(li.blocks.map(b=>b.name),['Z','AA','ZZZ']);
+  assert.deepEqual(li.blocks.map(b=>[b.gridRow,b.gridCol]),[[0,0],[0,1],[1,0]]);
 });

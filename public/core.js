@@ -148,31 +148,39 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
   for(const [kind,items] of groups){
     const primary=kind===mode;
     if(!primary&&!items.length)continue;
-    const naturalCols=kind==='numbered'?items.reduce((n,b)=>Math.max(n,parts(b.name)[1]),0):(primary?grid.blockCols||venue.columns:venue.columns);
-    const cols=kind==='numbered'?Math.max(naturalCols,primary?grid.blockCols||0:0):naturalCols;
-    const naturalRows=kind==='numbered'?items.reduce((n,b)=>Math.max(n,alphaIndex(parts(b.name)[0])+1),0):items.reduce((n,b)=>Math.max(n,Math.floor(alphaIndex(b.name)/Math.max(1,cols))+1),0);
+    // Compact alphabetic names using only names observed across all concert dates.
+    // Numeric gaps within an observed prefix still represent their original positions.
+    const letters=[...new Set(items.map(b=>parts(b.name)[0]))];
+    const letterIndex=new Map(letters.map((name,i)=>[name,i]));
+    const fixedCols=primary?grid.blockCols||0:0;
+    const naturalCols=kind==='numbered'?items.reduce((n,b)=>Math.max(n,parts(b.name)[1]),0):Math.min(items.length,venue.columns);
+    const cols=kind==='numbered'?Math.max(naturalCols,fixedCols):(fixedCols||naturalCols);
+    const naturalRows=kind==='numbered'?letters.length:Math.ceil(items.length/Math.max(1,cols));
+    // Explicit manual grid dimensions can reserve trailing drawing space, but no
+    // invented alphabet names are filled into that space.
     const rows=Math.max(naturalRows,primary?grid.blockRows||0:0);
     if(!rows||!cols)continue;
     if(primary&&((grid.blockRows&&naturalRows>grid.blockRows)||(kind==='numbered'&&grid.blockCols&&naturalCols>grid.blockCols)))rangeExpanded=true;
     const sectionTop=top;
     sections.push({kind,rows,cols,top:sectionTop});
-    const at=(row,col)=>kind==='numbered'?alphaLabel(row)+(col+1):alphaLabel(row*cols+col);
     const point=(row,col)=>({x:grid.leftMargin+col*pitchX,y:sectionTop+row*pitchY});
     for(const b of items){
-      const [letters,number]=parts(b.name),ordinal=alphaIndex(letters);
+      const [label,number]=parts(b.name),ordinal=letterIndex.get(label);
       const row=kind==='numbered'?ordinal:Math.floor(ordinal/cols),col=kind==='numbered'?number-1:ordinal%cols;
       const p=point(row,col),o=overrides[b.name]||{};
       b.defaultX=p.x;b.defaultY=p.y;b.gridRow=row;b.gridCol=col;
       b.x=Number.isFinite(o.x)?o.x:p.x;b.y=Number.isFinite(o.y)?o.y:p.y;
     }
-    totalSlots+=rows*cols;
-    if(rows*cols+slots.length<=maxGuides){
-      for(let row=0;row<rows;row++)for(let col=0;col<cols;col++){
-        const name=at(row,col),p=point(row,col),actual=actualMap.get(name);
-        if(actual&&items.includes(actual)){slots.push({...actual,observed:true});}
+    const guideCount=kind==='numbered'?letters.length*cols:items.length;
+    totalSlots+=guideCount;
+    if(guideCount+slots.length<=maxGuides){
+      if(kind==='letters')slots.push(...items.map(b=>({...b,observed:true})));
+      else for(let row=0;row<letters.length;row++)for(let col=0;col<cols;col++){
+        const name=letters[row]+(col+1),p=point(row,col),actual=actualMap.get(name);
+        if(actual){slots.push({...actual,observed:true});}
         else {slots.push({name,gridRow:row,gridCol:col,...p,w:basicSeats*venue.seatWidth,h:basicRows*venue.rowPitch,rows:basicRows,seats:basicSeats,observedRows:0,observedSeats:0,observed:false,rotation:0,displayW:basicSeats*venue.seatWidth,displayH:basicRows*venue.rowPitch});}
       }
-    }else{ // Preserve absolute coordinates but avoid millions of unobserved SVG nodes.
+    }else{
       sparseGuides=true;slots.push(...items.map(b=>({...b,observed:true})));
     }
     width=Math.max(width,grid.leftMargin+(cols-1)*pitchX+slotW);
@@ -195,6 +203,17 @@ export function autoLayout(responses, rawVenue, overrides={}, config={}){
   const hasGrid=layout.sections.length>0;
   const venue={...metrics,width:Math.max(hasGrid?12:20,contentWidth)+1,depth:Math.max(hasGrid?12:16,contentDepth)+1};
   return {venue,layout};
+}
+// No selection side effects: searching only filters the dropdown options.
+const searchText=value=>String(value??'').normalize('NFKC').toLocaleLowerCase('ja');
+export function filterConcerts(events,venues,query=''){
+  const terms=searchText(query).trim().split(/\s+/).filter(Boolean);
+  const names=new Map(venues.map(v=>[v.id,v.name]));
+  return events.filter(e=>{
+    const dates=e.dates||[];
+    const hay=searchText([e.title,e.artist,names.get(e.venueId),...dates,...dates.map(d=>d.replaceAll('-','/'))].join(' '));
+    return terms.every(term=>hay.includes(term));
+  });
 }
 export const seatKey=r=>r.block+'|'+r.row+'|'+r.seat;
 export const responseKey=r=>r.date+'|'+seatKey(r);
