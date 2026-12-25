@@ -20,24 +20,96 @@ export function normalizeVenue(raw){
 }
 const parts=s=>{const m=s.match(/^([A-Z]+)(\d+)?$/);return [m?.[1]??s,Number(m?.[2]??0)]};
 export const compareBlocks=(a,b)=>{const [x,i]=parts(a),[y,j]=parts(b);return x.length-y.length||x.localeCompare(y)||i-j;};
-export function layoutBlocks(responses, venue, overrides={}) {
-  const by=new Map();
-  for(const r of responses){const old=by.get(r.block)||{name:r.block,rows:0,seats:0};old.rows=Math.max(old.rows,r.row);old.seats=Math.max(old.seats,r.seat);by.set(r.block,old);}
-  for(const [k,o] of Object.entries(overrides))if(!by.has(k)&&o.rows>0&&o.seats>0)by.set(k,{name:k,rows:0,seats:0});
-  const blocks=[...by.values()].sort((a,b)=>compareBlocks(a.name,b.name));
-  const numbered=blocks.length>0&&blocks.every(b=>parts(b.name)[1]>0);
-  const bands=[];
-  if(numbered){for(const b of blocks){let band=bands.at(-1);const prefix=parts(b.name)[0];if(!band||band.prefix!==prefix){band={prefix,items:[]};bands.push(band);}band.items.push(b);}}
-  else for(let i=0;i<blocks.length;i+=venue.columns)bands.push({items:blocks.slice(i,i+venue.columns)});
-  let y=venue.front;
-  for(const band of bands){
-    for(const b of band.items){const o=overrides[b.name]||{};b.observedRows=b.rows;b.observedSeats=b.seats;b.rows=Math.max(b.rows,Number(o.rows)||0);b.seats=Math.max(b.seats,Number(o.seats)||0);b.w=b.seats*venue.seatWidth;b.h=b.rows*venue.rowPitch;}
-    const width=band.items.reduce((s,b)=>s+b.w,0)+Math.max(0,band.items.length-1)*venue.gap;
-    let x=Math.max(0,(venue.width-width)/2);
-    for(const b of band.items){const o=overrides[b.name]||{};b.x=Number.isFinite(o.x)?o.x:x;b.y=Number.isFinite(o.y)?o.y:y;x+=b.w+venue.gap;}
-    y+=Math.max(...band.items.map(b=>b.h),0)+venue.rowGap;
+// Spreadsheet-style ordinal: A=0, Z=25, AA=26.
+export function alphaIndex(label){let n=0;for(const c of String(label))n=n*26+c.charCodeAt(0)-64;return n-1;}
+export function alphaLabel(index){let n=index+1,out='';while(n>0){n--;out=String.fromCharCode(65+n%26)+out;n=Math.floor(n/26);}return out;}
+export function normalizeGrid(raw={}){
+  const mode=['auto','numbered','letters'].includes(raw.mode)?raw.mode:'auto';
+  const bounds={blockRows:18278,blockCols:999,seatRows:200,seatCols:300};
+  const grid={mode,leftMargin:0};
+  for(const [k,max] of Object.entries(bounds)){
+    const v=raw[k];
+    if(v===undefined||v===null||v==='')continue;
+    const n=Number(v);if(!Number.isInteger(n)||n<1||n>max)throw Error('ブロック・座席の基本サイズを確認してください');
+    grid[k]=n;
   }
-  return {blocks,numbered,overflow:blocks.some(b=>b.x<0||b.y<0||b.x+b.w>venue.width+.001||b.y+b.h>venue.depth+.001)};
+  if(raw.leftMargin!==undefined&&raw.leftMargin!==null&&raw.leftMargin!==''){
+    const n=Number(raw.leftMargin);if(!Number.isFinite(n)||n<0||n>300)throw Error('左側余白は0〜300mで指定してください');grid.leftMargin=n;
+  }
+  return grid;
+}
+export function layoutBlocks(responses, venue, overrides={}, config={}) {
+  const grid=normalizeGrid(config||{});
+  const by=new Map();
+  for(const r of responses){
+    if(!/^[A-Z]{1,3}(?:[1-9][0-9]{0,2})?$/.test(r.block))continue;
+    const old=by.get(r.block)||{name:r.block,observedRows:0,observedSeats:0};
+    old.observedRows=Math.max(old.observedRows,r.row);old.observedSeats=Math.max(old.observedSeats,r.seat);by.set(r.block,old);
+  }
+  const blocks=[...by.values()].sort((a,b)=>compareBlocks(a.name,b.name));
+  // Common dimensions are derived from every response, not from the selected date.
+  const maxRows=blocks.reduce((n,b)=>Math.max(n,b.observedRows),0),maxSeats=blocks.reduce((n,b)=>Math.max(n,b.observedSeats),0);
+  const basicRows=Math.max(1,grid.seatRows||0,maxRows),basicSeats=Math.max(1,grid.seatCols||0,maxSeats);
+  let slotRows=basicRows,slotSeats=basicSeats;
+  for(const b of blocks){
+    const o=overrides[b.name]||{};
+    // A per-block override may shrink a block's guide, but never hides observed seats.
+    b.rows=Math.max(b.observedRows,Number.isInteger(o.rows)&&o.rows>0?o.rows:basicRows);
+    b.seats=Math.max(b.observedSeats,Number.isInteger(o.seats)&&o.seats>0?o.seats:basicSeats);
+    b.w=b.seats*venue.seatWidth;b.h=b.rows*venue.rowPitch;
+    slotRows=Math.max(slotRows,b.rows);slotSeats=Math.max(slotSeats,b.seats);
+  }
+  const slotW=slotSeats*venue.seatWidth,slotH=slotRows*venue.rowPitch;
+  const pitchX=slotW+venue.gap,pitchY=slotH+venue.rowGap;
+  const numberedBlocks=blocks.filter(b=>parts(b.name)[1]>0),letterBlocks=blocks.filter(b=>parts(b.name)[1]===0);
+  const hasNumbered=numberedBlocks.length>0,hasLetters=letterBlocks.length>0;
+  const mode=grid.mode==='auto'?(hasLetters&&!hasNumbered?'letters':'numbered'):grid.mode;
+  const mixed=hasNumbered&&hasLetters;
+  const mismatch=(mode==='numbered'&&hasLetters)||(mode==='letters'&&hasNumbered);
+  const slots=[],sections=[];
+  const maxGuides=1200;
+  let top=venue.front, width=grid.leftMargin,height=top,sparseGuides=false,totalSlots=0,rangeExpanded=false;
+  const actualMap=new Map(blocks.map(b=>[b.name,b]));
+  const groups=mode==='letters'?[['letters',letterBlocks],['numbered',numberedBlocks]]:[['numbered',numberedBlocks],['letters',letterBlocks]];
+  for(const [kind,items] of groups){
+    const primary=kind===mode;
+    if(!primary&&!items.length)continue;
+    const naturalCols=kind==='numbered'?items.reduce((n,b)=>Math.max(n,parts(b.name)[1]),0):(primary?grid.blockCols||venue.columns:venue.columns);
+    const cols=kind==='numbered'?Math.max(naturalCols,primary?grid.blockCols||0:0):naturalCols;
+    const naturalRows=kind==='numbered'?items.reduce((n,b)=>Math.max(n,alphaIndex(parts(b.name)[0])+1),0):items.reduce((n,b)=>Math.max(n,Math.floor(alphaIndex(b.name)/Math.max(1,cols))+1),0);
+    const rows=Math.max(naturalRows,primary?grid.blockRows||0:0);
+    if(!rows||!cols)continue;
+    if(primary&&((grid.blockRows&&naturalRows>grid.blockRows)||(kind==='numbered'&&grid.blockCols&&naturalCols>grid.blockCols)))rangeExpanded=true;
+    const sectionTop=top;
+    sections.push({kind,rows,cols,top:sectionTop});
+    const at=(row,col)=>kind==='numbered'?alphaLabel(row)+(col+1):alphaLabel(row*cols+col);
+    const point=(row,col)=>({x:grid.leftMargin+col*pitchX,y:sectionTop+row*pitchY});
+    for(const b of items){
+      const [letters,number]=parts(b.name),ordinal=alphaIndex(letters);
+      const row=kind==='numbered'?ordinal:Math.floor(ordinal/cols),col=kind==='numbered'?number-1:ordinal%cols;
+      const p=point(row,col),o=overrides[b.name]||{};
+      b.defaultX=p.x;b.defaultY=p.y;b.gridRow=row;b.gridCol=col;
+      b.x=Number.isFinite(o.x)?o.x:p.x;b.y=Number.isFinite(o.y)?o.y:p.y;
+    }
+    totalSlots+=rows*cols;
+    if(rows*cols+slots.length<=maxGuides){
+      for(let row=0;row<rows;row++)for(let col=0;col<cols;col++){
+        const name=at(row,col),p=point(row,col),actual=actualMap.get(name);
+        if(actual&&items.includes(actual)){slots.push({...actual,observed:true});}
+        else {slots.push({name,gridRow:row,gridCol:col,...p,w:basicSeats*venue.seatWidth,h:basicRows*venue.rowPitch,rows:basicRows,seats:basicSeats,observedRows:0,observedSeats:0,observed:false});}
+      }
+    }else{ // Preserve absolute coordinates but avoid millions of unobserved SVG nodes.
+      sparseGuides=true;slots.push(...items.map(b=>({...b,observed:true})));
+    }
+    width=Math.max(width,grid.leftMargin+(cols-1)*pitchX+slotW);
+    height=Math.max(height,sectionTop+(rows-1)*pitchY+slotH);
+    top=sectionTop+rows*pitchY+(mixed?venue.rowGap:0);
+  }
+  const primary=sections.find(s=>s.kind===mode);
+  const effective={mode,blockRows:primary?.rows||grid.blockRows||0,blockCols:primary?.cols||grid.blockCols||(mode==='letters'?venue.columns:0),seatRows:basicRows,seatCols:basicSeats,leftMargin:grid.leftMargin};
+  const expanded=rangeExpanded||Boolean(grid.seatRows&&maxRows>grid.seatRows)||Boolean(grid.seatCols&&maxSeats>grid.seatCols);
+  const overflow=width>venue.width+.001||height>venue.depth+.001||blocks.some(b=>b.x<0||b.y<0||b.x+b.w>venue.width+.001||b.y+b.h>venue.depth+.001);
+  return {blocks,slots,sections,effective,numbered:mode==='numbered',mixed,mismatch,overflow,expanded,sparseGuides,totalSlots,width,height,basicRows,basicSeats,slotW,slotH};
 }
 export const seatKey=r=>r.block+'|'+r.row+'|'+r.seat;
 export const responseKey=r=>r.date+'|'+seatKey(r);

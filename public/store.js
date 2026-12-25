@@ -1,7 +1,7 @@
-import * as configModule from './firebase-config.js?v=0.1.2';
+import * as configModule from './firebase-config.js?v=0.1.3';
 const firebaseConfig=configModule.firebaseConfig||{};
 const appCheckSiteKey=configModule.appCheckSiteKey||'';
-import {uid} from './core.js?v=0.1.2';
+import {uid} from './core.js?v=0.1.3';
 const KEY='diamond-stage-v010-local';
 const required=['apiKey','authDomain','projectId','appId'];
 const missing=required.filter(k=>typeof firebaseConfig[k]!=='string'||!firebaseConfig[k].trim());
