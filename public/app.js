@@ -39,7 +39,7 @@ function svgMap(){
   <text x="${v.width/2}" y="${v.depth+1.55}" font-size="${fs*.9}" text-anchor="middle" fill="#8793a8">${v.width}m × ${v.depth}m</text>
   ${l.blocks.map(b=>`<g class="svg-click" data-block="${esc(b.name)}"><rect x="${b.x-.13}" y="${b.y-.13}" width="${b.w+.26}" height="${b.h+.26}" fill="none" stroke="#d1d9e7" stroke-width=".09" stroke-dasharray=".3 .2"/><text x="${b.x+b.w/2}" y="${b.y-.35}" text-anchor="middle" font-weight="bold" font-size="${fs}" fill="#51617a">${esc(b.name)}</text></g>`).join('')}
   ${rects.map(r=>{const size=Math.min(r.w,r.h)*.82;return `<rect x="${r.x+(r.w-size)/2}" y="${r.y+(r.h-size)/2}" width="${size}" height="${size}" rx=".055" class="svg-click" data-seat="${esc(r.block+'|'+r.row+'|'+r.seat)}" fill="${state.color?r.color:'#627bc8'}"><title>${esc(r.block)} ${r.row}列 ${r.seat}番 / ${r.count}件 / ${esc([...r.channels].map(x=>x||'未指定').join('・'))}</title></rect>`;}).join('')}
-  ${shapesSVG}</svg>`;
+  ${shapeSVG}</svg>`;
 }
 function filters(){const e=current();return `<div class="filters"><label>公演日 <select id="date-filter">${opt('','全公演',state.date)}${e.dates.map(d=>opt(d,fmtDate(d),state.date)).join('')}</select></label><label>当選枠 <select id="channel-filter">${opt('*','すべて',state.channel)}${CHANNELS.map(c=>opt(c,c||'未指定',state.channel)).join('')}</select></label></div>`;}
 function mapView(){
