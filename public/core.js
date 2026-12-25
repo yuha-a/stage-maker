@@ -46,6 +46,71 @@ export function normalizeGrid(raw={}){
   }
   return grid;
 }
+export const normalizeRotation=value=>[0,90,180,270].includes(value)?value:0;
+export function blockFootprint(w,h,rotation=0){
+  return rotation===90||rotation===270?{displayW:h,displayH:w}:{displayW:w,displayH:h};
+}
+// Coordinates are the upper-left of the rotated footprint, not its pivot.
+export function blockTransform(b){
+  switch(normalizeRotation(b.rotation)){
+    case 90:return `translate(${b.x+b.h} ${b.y}) rotate(90)`;
+    case 180:return `translate(${b.x+b.w} ${b.y+b.h}) rotate(180)`;
+    case 270:return `translate(${b.x} ${b.y+b.w}) rotate(270)`;
+    default:return `translate(${b.x} ${b.y})`;
+  }
+}
+export function rotatedRect(b,x,y,w,h){
+  switch(normalizeRotation(b.rotation)){
+    case 90:return {x:b.x+b.h-y-h,y:b.y+x,w:h,h:w};
+    case 180:return {x:b.x+b.w-x-w,y:b.y+b.h-y-h,w,h};
+    case 270:return {x:b.x+y,y:b.y+b.w-x-w,w:h,h:w};
+    default:return {x:b.x+x,y:b.y+y,w,h};
+  }
+}
+const roundPosition=n=>Math.max(0,Math.round(n*10000)/10000);
+function patchPlacement(overrides,blocks,position){
+  const result={...overrides};
+  for(const b of blocks){
+    const p=position(b);
+    result[b.name]={...result[b.name],x:roundPosition(p.x),y:roundPosition(p.y),rotation:normalizeRotation(p.rotation??b.rotation)};
+  }
+  return result;
+}
+export function moveBlocks(overrides,blocks,dx,dy){
+  if(!blocks.length||!Number.isFinite(dx)||!Number.isFinite(dy))return overrides;
+  const delta=clampMove(blocks,dx,dy);
+  return patchPlacement(overrides,blocks,b=>({x:b.x+delta.dx,y:b.y+delta.dy}));
+}
+export function clampMove(blocks,dx,dy){
+  return {dx:Math.max(dx,-Math.min(...blocks.map(b=>b.x))),dy:Math.max(dy,-Math.min(...blocks.map(b=>b.y)))};
+}
+export function rotateBlocks(overrides,blocks,angle){
+  if(!blocks.length||![90,180,270].includes(angle))return overrides;
+  return patchPlacement(overrides,blocks,b=>{
+    const rotation=(normalizeRotation(b.rotation)+angle)%360;
+    const {displayW,displayH}=blockFootprint(b.w,b.h,rotation);
+    return {x:b.x+(b.displayW-displayW)/2,y:b.y+(b.displayH-displayH)/2,rotation};
+  });
+}
+// Equal-spacing operations pack in the current spatial order, with aligned tops/lefts.
+export function alignBlocks(overrides,blocks,kind,gap=1){
+  if(blocks.length<2||!['horizontal','vertical','left','top'].includes(kind))return overrides;
+  const x=Math.min(...blocks.map(b=>b.x)),y=Math.min(...blocks.map(b=>b.y));
+  if(kind==='left'||kind==='top')return patchPlacement(overrides,blocks,b=>({x:kind==='left'?x:b.x,y:kind==='top'?y:b.y}));
+  const horizontal=kind==='horizontal';
+  const ordered=[...blocks].sort((a,b)=>(horizontal?a.x-b.x:a.y-b.y)||compareBlocks(a.name,b.name));
+  gap=Number.isFinite(gap)?Math.max(0,gap):1;
+  let offset=horizontal?x:y;
+  return patchPlacement(overrides,ordered,b=>{
+    const p={x:horizontal?offset:x,y:horizontal?y:offset};
+    offset+=(horizontal?b.displayW:b.displayH)+gap;return p;
+  });
+}
+export function resetPlacement(overrides){
+  return Object.fromEntries(Object.entries(overrides).map(([name,o])=>{
+    const {x,y,rotation,...rest}=o;return [name,rest];
+  }).filter(([,o])=>Object.keys(o).length));
+}
 export function layoutBlocks(responses, venue, overrides={}, config={}) {
   const grid=normalizeGrid(config||{});
   const by=new Map();
@@ -65,6 +130,7 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
     b.rows=Math.max(b.observedRows,Number.isInteger(o.rows)&&o.rows>0?o.rows:basicRows);
     b.seats=Math.max(b.observedSeats,Number.isInteger(o.seats)&&o.seats>0?o.seats:basicSeats);
     b.w=b.seats*venue.seatWidth;b.h=b.rows*venue.rowPitch;
+    b.rotation=normalizeRotation(o.rotation);Object.assign(b,blockFootprint(b.w,b.h,b.rotation));
     slotRows=Math.max(slotRows,b.rows);slotSeats=Math.max(slotSeats,b.seats);
   }
   const slotW=slotSeats*venue.seatWidth,slotH=slotRows*venue.rowPitch;
@@ -104,7 +170,7 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
       for(let row=0;row<rows;row++)for(let col=0;col<cols;col++){
         const name=at(row,col),p=point(row,col),actual=actualMap.get(name);
         if(actual&&items.includes(actual)){slots.push({...actual,observed:true});}
-        else {slots.push({name,gridRow:row,gridCol:col,...p,w:basicSeats*venue.seatWidth,h:basicRows*venue.rowPitch,rows:basicRows,seats:basicSeats,observedRows:0,observedSeats:0,observed:false});}
+        else {slots.push({name,gridRow:row,gridCol:col,...p,w:basicSeats*venue.seatWidth,h:basicRows*venue.rowPitch,rows:basicRows,seats:basicSeats,observedRows:0,observedSeats:0,observed:false,rotation:0,displayW:basicSeats*venue.seatWidth,displayH:basicRows*venue.rowPitch});}
       }
     }else{ // Preserve absolute coordinates but avoid millions of unobserved SVG nodes.
       sparseGuides=true;slots.push(...items.map(b=>({...b,observed:true})));
@@ -116,7 +182,7 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
   const primary=sections.find(s=>s.kind===mode);
   const effective={mode,blockRows:primary?.rows||grid.blockRows||0,blockCols:primary?.cols||grid.blockCols||(mode==='letters'?venue.columns:0),seatRows:basicRows,seatCols:basicSeats,leftMargin:grid.leftMargin};
   const expanded=rangeExpanded||Boolean(grid.seatRows&&maxRows>grid.seatRows)||Boolean(grid.seatCols&&maxSeats>grid.seatCols);
-  const overflow=width>venue.width+.001||height>venue.depth+.001||blocks.some(b=>b.x<0||b.y<0||b.x+b.w>venue.width+.001||b.y+b.h>venue.depth+.001);
+  const overflow=width>venue.width+.001||height>venue.depth+.001||blocks.some(b=>b.x<0||b.y<0||b.x+b.displayW>venue.width+.001||b.y+b.displayH>venue.depth+.001);
   return {blocks,slots,sections,effective,numbered:mode==='numbered',mixed,mismatch,overflow,expanded,sparseGuides,totalSlots,width,height,basicRows,basicSeats,slotW,slotH};
 }
 // Logical drawing envelope: only response positions, block settings and
@@ -124,8 +190,8 @@ export function layoutBlocks(responses, venue, overrides={}, config={}) {
 export function autoLayout(responses, rawVenue, overrides={}, config={}){
   const metrics=drawingMetrics(rawVenue);
   const layout=layoutBlocks(responses,metrics,overrides,config);
-  const contentWidth=layout.blocks.reduce((n,b)=>Math.max(n,b.x+b.w),layout.width||0);
-  const contentDepth=layout.blocks.reduce((n,b)=>Math.max(n,b.y+b.h),layout.height||0);
+  const contentWidth=layout.blocks.reduce((n,b)=>Math.max(n,b.x+b.displayW),layout.width||0);
+  const contentDepth=layout.blocks.reduce((n,b)=>Math.max(n,b.y+b.displayH),layout.height||0);
   const hasGrid=layout.sections.length>0;
   const venue={...metrics,width:Math.max(hasGrid?12:20,contentWidth)+1,depth:Math.max(hasGrid?12:16,contentDepth)+1};
   return {venue,layout};
@@ -139,7 +205,7 @@ export function mergeSeats(responses){
 }
 export function seatRects(responses, layout, venue){
   const map=new Map(layout.blocks.map(b=>[b.name,b]));
-  return mergeSeats(responses).flatMap(s=>{const b=map.get(s.block);return b?[{...s,x:b.x+(s.seat-1)*venue.seatWidth,y:b.y+(s.row-1)*venue.rowPitch,w:venue.seatWidth,h:venue.rowPitch}]:[];});
+  return mergeSeats(responses).flatMap(s=>{const b=map.get(s.block);return b?[{...s,...rotatedRect(b,(s.seat-1)*venue.seatWidth,(s.row-1)*venue.rowPitch,venue.seatWidth,venue.rowPitch)}]:[];});
 }
 export function parseCSV(text){
   text=text.replace(/^\uFEFF/,'');const rows=[];let line=[],field='',quoted=false;

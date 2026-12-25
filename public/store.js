@@ -1,7 +1,7 @@
-import * as configModule from './firebase-config.js?v=0.1.5';
+import * as configModule from './firebase-config.js?v=0.1.6';
 const firebaseConfig=configModule.firebaseConfig||{};
 const appCheckSiteKey=configModule.appCheckSiteKey||'';
-import {uid} from './core.js?v=0.1.5';
+import {uid} from './core.js?v=0.1.6';
 const KEY='diamond-stage-v010-local';
 const required=['apiKey','authDomain','projectId','appId'];
 const missing=required.filter(k=>typeof firebaseConfig[k]!=='string'||!firebaseConfig[k].trim());
@@ -41,6 +41,7 @@ export async function createStore({onPhase=()=>{}}={}){
       listVenues:async()=>read().venues,listEvents:async()=>read().events,
       putVenue:async v=>{read();db.venues=db.venues.filter(x=>x.id!==v.id).concat(v);save();},
       putEvent:async e=>{read();db.events=db.events.filter(x=>x.id!==e.id).concat(e);save();},
+      putLayout:async(id,overrides)=>{read();const e=db.events.find(x=>x.id===id);if(!e)throw Error('公演が見つかりません');e.overrides=overrides;save();},
       listResponses:async id=>read().responses[id]||[],
       putResponses:async(id,rs)=>{read();let xs=db.responses[id]||[];const ids=new Set(rs.map(r=>r.id));db.responses[id]=xs.filter(r=>!ids.has(r.id)).concat(rs);save();},
       deleteResponse:async(id,rid)=>{read();db.responses[id]=(db.responses[id]||[]).filter(r=>r.id!==rid);save();},
@@ -79,6 +80,7 @@ export async function createStore({onPhase=()=>{}}={}){
     listVenues:()=>readList('venues'),listEvents:()=>readList('concerts'),
     putVenue:v=>set(['venues',v.id],v),
     putEvent:async e=>{const vs=await withTimeout(f.getDocFromServer(doc('venues',e.venueId)),'会場情報の読み込み');const batch=f.writeBatch(db);batch.set(doc('concerts',e.id),omitId(e));batch.set(doc('publicForms',e.id),{artist:e.artist,title:e.title,venue:vs.data()?.name||'',dates:e.dates,open:e.formOpen});await batch.commit();},
+    putLayout:(id,overrides)=>f.updateDoc(doc('concerts',id),{overrides}),
     listResponses:id=>readList('concerts',id,'responses'),
     putResponses:async(id,rs)=>{for(let i=0;i<rs.length;i+=400){const batch=f.writeBatch(db);for(const r of rs.slice(i,i+400))batch.set(doc('concerts',id,'responses',r.id),{...omitId(r),createdAt:r.createdAt||Date.now()});await batch.commit();}},
     deleteResponse:(id,rid)=>f.deleteDoc(doc('concerts',id,'responses',rid)),

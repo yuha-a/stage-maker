@@ -1,5 +1,5 @@
-import {CHANNELS,COLORS,uid,normalizeResponse,normalizeVenue,seatRects,responseKey,parseCSV,toCSV,compareBlocks,normalizeGrid,autoLayout} from './core.js?v=0.1.5';
-import {createStore} from './store.js?v=0.1.5';
+import {CHANNELS,COLORS,uid,normalizeResponse,normalizeVenue,seatRects,responseKey,parseCSV,toCSV,compareBlocks,normalizeGrid,autoLayout,blockTransform,moveBlocks,clampMove,rotateBlocks,alignBlocks,resetPlacement} from './core.js?v=0.1.6';
+import {createStore} from './store.js?v=0.1.6';
 const $=s=>document.querySelector(s), app=$('#app'),modal=$('#modal'),body=$('#modal-body');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const opt=(value,text,selected)=>`<option value="${esc(value)}" ${value===selected?'selected':''}>${esc(text)}</option>`;
@@ -10,7 +10,43 @@ const selectField=(label,name,opts)=>`<label class="field"><span>${label}</span>
 const button=(label,act,cls='',extra='')=>`<button type="button" class="${cls}" data-action="${act}" ${extra}>${label}</button>`;
 const brand=()=>'<div class="brand"><div class="diamond" aria-hidden="true">◇</div><div><strong>diamond-stage</strong><small>Alamerl</small></div></div>';
 const state={store:null,user:null,events:[],venues:[],eventId:'',responses:[],tab:'map',date:'',channel:'*',mode:'seat',guides:true,missingGuides:false,zoom:100,authEpoch:0,page:1,search:'',busy:false};
+let editor=null, layoutSaving=false;
 let toastId=0;
+const selectedBlocks=()=>layout()?.blocks.filter(b=>editor?.selected.has(b.name))||[];
+function beginLayout(){
+  if(editor||!layout()?.blocks.length)return;
+  editor={eventId:state.eventId,overrides:structuredClone(current().overrides||{}),selected:new Set(),multi:false,pan:false,dirty:false};
+  render();
+}
+function updateDraft(overrides){
+  if(!editor||layoutSaving||overrides===editor.overrides)return;
+  editor.overrides=overrides;editor.dirty=true;render();
+}
+function discardLayout(ask=true){
+  if(!editor)return true;
+  if(layoutSaving)return false;
+  if(ask&&editor.dirty&&!confirm('保存していない配置変更を破棄しますか？'))return false;
+  editor=null;return true;
+}
+async function commitLayout(){
+  if(!editor||layoutSaving)return;
+  if(!editor.dirty){editor=null;render();return;}
+  const draft=editor,epoch=state.authEpoch;
+  layoutSaving=true;render();
+  try {
+    await state.store.putLayout(draft.eventId,draft.overrides);
+    if(epoch!==state.authEpoch||editor!==draft)return;
+    state.events=state.events.map(e=>e.id===draft.eventId?{...e,overrides:draft.overrides}:e);
+    editor=null;toast('ブロック配置を保存しました');
+  }finally{if(epoch===state.authEpoch){layoutSaving=false;render();}}
+}
+function selectBlock(name,toggle=false){
+  if(!editor||layoutSaving||!layout()?.blocks.some(b=>b.name===name))return;
+  if(toggle){if(editor.selected.has(name))editor.selected.delete(name);else editor.selected.add(name);}
+  else editor.selected=new Set([name]);
+  render();
+}
+
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastId);toastId=setTimeout(()=>t.classList.remove('show'),4500);}
 function fail(e){console.error(e);toast(e?.message||'処理に失敗しました');}
 function errorHint(error){
@@ -38,9 +74,10 @@ function rawVenue(){return state.venues.find(v=>v.id===current()?.venueId);}
 let geometryCache=null;
 function geometry(){
   const event=current(),raw=rawVenue();if(!event||!raw)return null;
-  if(geometryCache?.event===event&&geometryCache.raw===raw&&geometryCache.responses===state.responses)return geometryCache.value;
-  const value=autoLayout(state.responses,raw,event.overrides||{},event.grid||{});
-  geometryCache={event,raw,responses:state.responses,value};return value;
+  const overrides=editor?.eventId===event.id?editor.overrides:event.overrides;
+  if(geometryCache?.event===event&&geometryCache.raw===raw&&geometryCache.responses===state.responses&&geometryCache.overrides===overrides)return geometryCache.value;
+  const value=autoLayout(state.responses,raw,overrides||{},event.grid||{});
+  geometryCache={event,raw,responses:state.responses,overrides,value};return value;
 }
 function venue(){return geometry()?.venue;}
 function filtered(){return state.responses.filter(r=>(!state.date||r.date===state.date)&&(state.channel==='*'||r.channel===state.channel));}
@@ -54,63 +91,80 @@ async function changeEvent(id){state.eventId=id;state.tab='map';state.date='';st
 function layout(){return geometry()?.layout;}
 function svgMap(l=layout(),rects=seatRects(filtered(),l,venue())){
   const v=venue(),blockMode=state.mode==='block',colorMode=state.mode==='channel';
-  const maxX=Math.max(v.width,l.width,l.blocks.reduce((n,b)=>Math.max(n,b.x+b.w),0));
-  const maxY=Math.max(v.depth,l.height,l.blocks.reduce((n,b)=>Math.max(n,b.y+b.h),0));
+  const extra=editor?Math.max(6,l.slotW,l.slotH):0;
+  const maxX=v.width+extra,maxY=v.depth+extra;
   const padding=Math.max(2,v.gap*.5,v.rowGap*.5),fs=Math.min(.85,Math.max(.45,v.seatWidth*.95));
   const axisSize=Math.min(v.seatWidth*.42,v.rowPitch*.35,.55);
-  const counts=new Map();for(const r of rects)counts.set(r.block,(counts.get(r.block)||0)+1);
+  const counts=new Map(),byBlock=new Map();
+  for(const r of rects){counts.set(r.block,(counts.get(r.block)||0)+1);if(!byBlock.has(r.block))byBlock.set(r.block,[]);byBlock.get(r.block).push(r);}
   const maxCount=Math.max(1,...counts.values());
-  const visibleGuides=l.slots.filter(b=>state.missingGuides||(counts.get(b.name)||0)>0);
+  const visibleGuides=l.slots.filter(b=>state.missingGuides||(counts.get(b.name)||0)>0||(editor&&b.observed));
   const actualGuides=visibleGuides.filter(b=>b.observed);
-  // Limit the total number of text labels for unusually large grids, but keep every
-  // seat coordinate intact. Normal 15 x 12 blocks have every axis label.
   const axisCount=actualGuides.reduce((n,b)=>n+b.rows+b.seats,0);
   const labelStep=Math.max(1,Math.ceil(axisCount/18000));
   const guideSVG=visibleGuides.map(b=>{
     const count=counts.get(b.name)||0,active=count>0,opacity=(blockMode&&active)?(.32+.53*count/maxCount):0;
-    const labelX=b.x+b.w/2,labelY=b.y-Math.max(.24,axisSize*.85);
+    const labelX=b.w/2,labelY=-Math.max(.24,axisSize*.85);
     const outline=b.observed?'#c9d4e5':'#e4e8ef';
     const nameColor=active?'#405b90':b.observed?'#718099':'#aab3c1';
     const labelNumbers=state.guides&&b.observed&&!blockMode;
     let numbers='';
     if(labelNumbers){
       const text=(x,y,n,anchor='middle')=>`<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="middle" font-size="${axisSize}" fill="#7a879d" pointer-events="none">${n}</text>`;
-      for(let i=1;i<=b.seats;i++)if(i===1||i===b.seats||i%labelStep===0)numbers+=text(b.x+(i-.5)*v.seatWidth,b.y-axisSize*.58,i);
-      for(let i=1;i<=b.rows;i++)if(i===1||i===b.rows||i%labelStep===0)numbers+=text(b.x-axisSize*.55,b.y+(i-.5)*v.rowPitch,i,'end');
+      for(let i=1;i<=b.seats;i++)if(i===1||i===b.seats||i%labelStep===0)numbers+=text((i-.5)*v.seatWidth,-axisSize*.58,i);
+      for(let i=1;i<=b.rows;i++)if(i===1||i===b.rows||i%labelStep===0)numbers+=text(-axisSize*.55,(i-.5)*v.rowPitch,i,'end');
     }
     const interactive=b.observed?'class="svg-click" data-block="'+esc(b.name)+'"':'';
     const rectFill=blockMode&&active?'#627bc8':'none';
-    return `<g ${interactive} data-slot="${esc(b.name)}" data-observed="${b.observed?'true':'false'}">
-      <rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx=".12" fill="${rectFill}" fill-opacity="${opacity}" stroke="${outline}" stroke-width=".08" stroke-dasharray="${b.observed?'.25 .18':'.18 .25'}"/>
+    const seatSVG=blockMode?'':(byBlock.get(b.name)||[]).map(r=>{const size=Math.min(r.w,r.h)*.86;return `<rect x="${r.x+(r.w-size)/2}" y="${r.y+(r.h-size)/2}" width="${size}" height="${size}" rx=".035" class="svg-click" data-seat="${esc(r.block+'|'+r.row+'|'+r.seat)}" fill="${colorMode?r.color:'#7088c7'}"><title>${esc(r.block)} ${r.row}列 ${r.seat}番 / ${r.count}件 / ${esc([...r.channels].map(x=>x||'未指定').join('・'))}</title></rect>`;}).join('');
+    const hit=editor&&b.observed?`<rect class="block-hit" x="${b.x}" y="${b.y}" width="${b.displayW}" height="${b.displayH}" fill="transparent" stroke="${editor.selected.has(b.name)?'#355ed1':'transparent'}" stroke-width=".22"/>`:'';
+    return `<g ${interactive} data-slot="${esc(b.name)}" data-observed="${b.observed?'true':'false'}" data-rotation="${b.rotation||0}"${editor?.selected.has(b.name)?' data-selected="true"':''}>
+      <g transform="${blockTransform(b)}"><rect x="0" y="0" width="${b.w}" height="${b.h}" rx=".12" fill="${rectFill}" fill-opacity="${opacity}" stroke="${outline}" stroke-width=".08" stroke-dasharray="${b.observed?'.25 .18':'.18 .25'}"/>
       <text x="${labelX}" y="${labelY-(labelNumbers?axisSize*.88:0)}" text-anchor="middle" font-weight="bold" font-size="${fs}" fill="${nameColor}">${esc(b.name)}</text>
       ${numbers}
-      ${blockMode&&active?`<text x="${labelX}" y="${b.y+b.h/2}" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="${Math.min(b.w*.26,b.h*.22,fs*1.75)}" font-weight="bold" pointer-events="none">${count}</text>`:''}
+      ${blockMode&&active?`<text x="${labelX}" y="${b.h/2}" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="${Math.min(b.w*.26,b.h*.22,fs*1.75)}" font-weight="bold" pointer-events="none">${count}</text>`:''}</g>
+      ${seatSVG}${hit}
       <title>${esc(b.name)} — ${count}席（表示条件内）${b.observed?'':'・未回答のブロック枠'}</title></g>`;
   }).join('');
-  const seatSVG=blockMode?'':rects.map(r=>{const size=Math.min(r.w,r.h)*.86;return `<rect x="${r.x+(r.w-size)/2}" y="${r.y+(r.h-size)/2}" width="${size}" height="${size}" rx=".035" class="svg-click" data-seat="${esc(r.block+'|'+r.row+'|'+r.seat)}" fill="${colorMode?r.color:'#7088c7'}"><title>${esc(r.block)} ${r.row}列 ${r.seat}番 / ${r.count}件 / ${esc([...r.channels].map(x=>x||'未指定').join('・'))}</title></rect>`;}).join('');
   return `<svg id="seatmap" xmlns="http://www.w3.org/2000/svg" viewBox="${-padding} ${-padding} ${maxX+padding*2} ${maxY+padding*2}" role="img" aria-label="回答座席マップ" font-family="sans-serif" style="width:${state.zoom}%;min-width:${Math.round(480*state.zoom/100)}px">
   <rect x="${-padding}" y="${-padding}" width="${maxX+padding*2}" height="${maxY+padding*2}" fill="#f9fafc"/>
-  <rect x="0" y="0" width="${v.width}" height="${v.depth}" rx=".2" fill="#fff" stroke="#b6c2d8" stroke-width=".13"/>
+  <rect x="0" y="0" width="${maxX}" height="${maxY}" rx=".2" fill="#fff" stroke="#b6c2d8" stroke-width=".13"/>
   <text x="${v.width/2}" y="-1.25" text-anchor="middle" fill="#66748b" font-size="${fs*1.5}">前方 / FRONT</text>
-  ${guideSVG}
-  ${seatSVG}</svg>`;
+  ${guideSVG}</svg>`;
 }
 function filters(){const e=current();return `<div class="filters"><label>公演日 <select id="date-filter">${opt('','全公演',state.date)}${e.dates.map(d=>opt(d,fmtDate(d),state.date)).join('')}</select></label><label>当選枠 <select id="channel-filter">${opt('*','すべて',state.channel)}${CHANNELS.map(c=>opt(c,c||'未指定',state.channel)).join('')}</select></label></div>`;}
 function mapView(){
   const e=current(),v=venue(),l=layout(),rs=filtered(),rects=seatRects(rs,l,v),unique=rects,days=new Set(rs.map(r=>r.date));
   const dims=l.effective;
   return `<div class="stats"><div class="stat"><small>回答数（表示中）</small><strong>${fmt(rs.length)} <small>件</small></strong></div><div class="stat"><small>座席数（重複除外）</small><strong>${fmt(unique.length)} <small>席</small></strong></div><div class="stat"><small>回答ブロック</small><strong>${new Set(rs.map(r=>r.block)).size} <small>個</small></strong></div><div class="stat"><small>対象公演日</small><strong>${days.size} <small>/ ${e.dates.length}日</small></strong></div></div>
-  <div class="map-layout"><section class="panel map-panel"><div class="panel-header"><div><h2>座席マップ</h2><p class="subtle">${esc(v.name)} · 描画範囲自動</p></div><div class="actions">${button('更新','reload','tiny')}${button('PNG出力','export-image','tiny')}</div></div>
+  <div class="map-layout"><section class="panel map-panel"><div class="panel-header"><div><h2>座席マップ</h2><p class="subtle">${esc(v.name)} · 描画範囲自動</p></div><div class="actions"> ${editor?`${button(layoutSaving?'保存中…':'配置を保存','save-layout','primary tiny',layoutSaving?'disabled':'')}${button('キャンセル','cancel-layout','tiny',layoutSaving?'disabled':'')}`:`${button('更新','reload','tiny')}${button('PNG出力','export-image','tiny')}${button('配置を編集','start-layout','primary tiny',l.blocks.length?'':'disabled')}`}</div></div>
   <div class="panel-body map-toolbar stack">${filters()}<div class="toolbar"><div class="map-modes" role="group" aria-label="表示モード">${[['seat','座席分布'],['block','ブロック分布'],['channel','当選枠']].map(([k,t])=>button(t,'display-mode',state.mode===k?'active':'',`data-mode="${k}" aria-pressed="${state.mode===k}"`)).join('')}</div><div class="filters"><label>拡大 <select id="zoom-select">${[50,75,100,150,200,300,400,600,800].map(n=>opt(String(n),n+'%',String(state.zoom))).join('')}</select></label><label class="check"><input id="guides-toggle" type="checkbox" ${state.guides?'checked':''}>番号表示</label><label class="check"><input id="missing-guides-toggle" type="checkbox" ${state.missingGuides?'checked':''}>未回答ブロック枠</label></div></div></div>
   
   ${l.expanded?'<div class="notice" style="margin:0 12px 10px">回答が設定サイズを超えたため、欠落しないように配置範囲を拡張しました。</div>':''}
   ${l.mismatch?'<div class="notice" style="margin:0 12px 10px">異なるブロック名の形式が含まれています。別の段に表示しました。公演設定と回答内容を確認してください。</div>':''}
   ${l.sparseGuides?'<div class="notice" style="margin:0 12px 10px">配置範囲が大きいため、未回答ブロック枠の表示を省略しています。回答位置は保持しています。</div>':''}
-  <div class="map-area">${svgMap(l,rects)}</div>
+  ${editor?`<div class="edit-banner"><div><b>配置編集モード</b> <span>${editor.dirty?'未保存':'変更なし'}</span></div><p>ブロックをドラッグして移動。複数選択するとまとめて移動できます。拡大時は「スクロール操作」で表示範囲を移動できます。</p><label class="check"><input id="multi-select" type="checkbox" ${editor.multi?'checked':''} ${layoutSaving?'disabled':''}>複数選択（Ctrl / Shiftでも選択）</label><label class="check"><input id="layout-pan" type="checkbox" ${editor.pan?'checked':''} ${layoutSaving?'disabled':''}>スクロール操作（ドラッグ移動を一時停止）</label></div>`:''}
+  <div class="map-area ${editor?(editor.pan?'editing panning':'editing'):''}">${svgMap(l,rects)}</div>
   <div class="legend">${state.mode==='channel'?CHANNELS.map(c=>`<span><i style="background:${COLORS[c]}"></i>${c||'未指定'}</span>`).join('')+'<span><i style="background:#45566e"></i>複数枠</span>':state.mode==='block'?'<span><i style="background:#627bc8"></i>回答あり・数字は実回答座席数</span>':'<span><i style="background:#7088c7"></i>回答あり</span>'}<span>空白＝回答なし</span>${state.missingGuides?'<span>点線＝配置枠（座席の補完なし）</span>':''}</div>
   </section><aside class="inspector">
-  <section class="panel"><div class="panel-header"><h2>ブロック配置</h2></div><div class="panel-body stack"><div class="grid-metrics"><div><span>固定グリッド</span><b>${dims.blockRows||'—'}段 × ${dims.blockCols||'—'}ブロック</b></div><div><span>基本ブロック</span><b>${dims.seatRows}列 × ${dims.seatCols}席</b></div></div><p class="caption">全公演の最大値から共通サイズを算出。欠番は詰めず、空白のまま保持します。</p>${button('基本サイズ・配置設定','edit-grid','full')}${button('現在のサイズを固定','fix-grid','tiny',!l.blocks.length||!dims.blockRows||!dims.blockCols?'disabled':'')}<div class="section-divider"></div><p class="caption">ブロック単位の調整（表示上の位置）</p><select id="block-select" aria-label="ブロックを選択"><option value="">ブロックを選択</option>${l.blocks.map(b=>opt(b.name,b.name,'')).join('')}</select><button data-action="edit-block" class="full">選択したブロックを編集</button>${button('自動配置に戻す','reset-blocks','ghost tiny')}</div></section>
+  ${editor?editorPanel(l):`<section class="panel"><div class="panel-header"><h2>ブロック配置</h2></div><div class="panel-body stack"><div class="grid-metrics"><div><span>固定グリッド</span><b>${dims.blockRows||'—'}段 × ${dims.blockCols||'—'}ブロック</b></div><div><span>基本ブロック</span><b>${dims.seatRows}列 × ${dims.seatCols}席</b></div></div><p class="caption">全公演の最大値から共通サイズを算出。欠番は詰めず、空白のまま保持します。</p>${button('基本サイズ・配置設定','edit-grid','full')}${button('現在のサイズを固定','fix-grid','tiny',!l.blocks.length||!dims.blockRows||!dims.blockCols?'disabled':'')}<div class="section-divider"></div><p class="caption">ブロック単位の調整（表示上の位置）</p><select id="block-select" aria-label="ブロックを選択"><option value="">ブロックを選択</option>${l.blocks.map(b=>opt(b.name,b.name,'')).join('')}</select><button data-action="edit-block" class="full">選択したブロックを編集</button>${button('自動配置に戻す','reset-blocks','ghost tiny')}</div></section>`}
   </aside></div>`;
+}
+function editorPanel(l){
+  const bs=selectedBlocks(),disabled=layoutSaving?'disabled':'',one=bs.length?disabled:'disabled',many=bs.length>1?disabled:'disabled';
+  return `<section class="panel"><div class="panel-header"><h2>配置ツール</h2><span class="tag">${bs.length}個選択</span></div><div class="panel-body stack">
+  <div class="actions">${button('すべて選択','select-all','tiny',disabled)}${button('選択解除','clear-selection','tiny',one)}</div>
+  <select id="layout-block-select" aria-label="ブロックを選択" ${disabled}><option value="">ブロックを選択</option>${l.blocks.map(b=>opt(b.name,b.name+(editor.selected.has(b.name)?'（選択中）':''),'')).join('')}</select>
+  <div class="selected-names">${bs.length?esc(bs.map(b=>b.name).join('、')):'マップまたは上のリストから選択'}</div>
+  <div class="section-divider"></div><b class="tool-heading">少し移動</b><div class="nudge-grid">${[['↑',0,-1],['←',-1,0],['↓',0,1],['→',1,0]].map(([t,dx,dy])=>button(t,'nudge-blocks','tiny',`data-dx="${dx}" data-dy="${dy}" ${one} aria-label="選択ブロックを${t}に移動"`)).join('')}</div>
+  <div class="section-divider"></div><b class="tool-heading">回転</b><div class="layout-tool-grid">${[90,180,270].map(angle=>button('↻ '+angle+'°','rotate-blocks','tiny',`data-angle="${angle}" ${one}`)).join('')}</div>
+  <p class="caption">各ブロックの中心を基準に回転します（端では位置を調整）。</p>
+  <div class="section-divider"></div><b class="tool-heading">整列・等間隔</b><div class="grid2">${button('横一列','align-blocks','tiny',`data-kind="horizontal" ${many}`)}${button('縦一列','align-blocks','tiny',`data-kind="vertical" ${many}`)}${button('左揃え','align-blocks','tiny',`data-kind="left" ${many}`)}${button('上揃え','align-blocks','tiny',`data-kind="top" ${many}`)}</div>
+  <p class="caption">横・縦一列は現在の並び順を維持し、一定の間隔で並べ直します。</p>
+  ${bs.length===1?button('選択ブロックの詳細調整','edit-selected','full',disabled):''}
+  <div class="section-divider"></div>${button('自動配置に戻す','reset-placement','ghost tiny',disabled)}
+  <p class="caption">元の位置・向きに戻します。列数・番号数の個別設定は残ります。</p>
+  </div></section>`;
 }
 function responsesView(){
   const term=state.search.toLowerCase();const rs=filtered().filter(r=>!term||[r.date,r.block,r.row,r.seat,r.channel].join(' ').toLowerCase().includes(term)).sort((a,b)=>b.date.localeCompare(a.date)||compareBlocks(a.block,b.block)||a.row-b.row||a.seat-b.seat);
@@ -122,12 +176,14 @@ function responsesView(){
 function settingsView(){const e=current(),v=venue();return `<div class="settings stack"><section class="panel"><div class="panel-header"><h2>公演情報</h2>${button('編集','edit-event')}</div><div class="panel-body stack"><div class="grid2"><div><p class="subtle">アーティスト</p><b>${esc(e.artist)}</b></div><div><p class="subtle">コンサート</p><b>${esc(e.title)}</b></div><div><p class="subtle">会場</p><b>${esc(v?.name)}</b></div><div><p class="subtle">公演日</p><b>${e.dates.map(fmtDate).join(' / ')}</b></div></div></div></section><section class="panel"><div class="panel-header"><h2>回答フォーム</h2><span class="tag ${e.formOpen?'open':''}">${e.formOpen?'受付中':'停止中'}</span></div><div class="panel-body stack"><p>URLを共有すると、ログインなしで座席情報を回答できます。回答一覧・座席マップは管理者限定です。</p><input readonly id="form-url" value="${esc(formURL())}" aria-label="回答URL"><div class="actions">${button('URLをコピー','copy-link','primary')}${button('フォームを開く','open-form')}${button(e.formOpen?'回答受付を停止':'回答受付を開始','toggle-open',e.formOpen?'danger':'')}</div><p class="caption">受付開始前に公開設定とApp Checkを確認してください。無料プランの上限を超えるとサービスが制限される可能性があります。ローカルプレビューではURLを別端末に共有できません。</p></div></section></div>`;}
 function venuesView(){return `<div class="section-head"><div><h2>会場管理</h2><p>会場名のみで登録できます。座席の描画範囲は各公演の回答から自動算出します。</p></div>${button('＋ 会場を登録','new-venue','primary')}</div><div class="venue-grid">${state.venues.map(v=>`<div class="venue-card"><h3>${esc(v.name)}</h3><div class="venue-metrics"><div>登録公演<b>${state.events.filter(e=>e.venueId===v.id).length}件</b></div><div>描画範囲<b>自動</b></div></div>${button('会場名を編集','edit-venue','',`data-id="${esc(v.id)}"`)}</div>`).join('')||'<div class="panel empty">会場を登録してください</div>'}</div>`;}
 function render(){
+  const area=$('.map-area'),scroll=area?{left:area.scrollLeft,top:area.scrollTop}:null;
   const e=current(),v=venue();
-  app.innerHTML=`<div class="shell"><aside class="sidebar">${brand()}<div class="side-title">コンサート ${button('＋','new-event','tiny','aria-label="公演を登録"')}</div><nav class="navlist">${state.events.map(x=>`<button class="navitem ${x.id===state.eventId&&state.tab!=='venues'?'active':''}" data-action="event" data-id="${esc(x.id)}"><b>${esc(x.title)}</b><small>${esc(x.artist)} · ${x.dates.length}公演</small></button>`).join('')||'<p class="caption">登録済み公演はありません</p>'}</nav>${button('会場管理','venues','navlink '+(state.tab==='venues'?'active':''))}<div class="sidebar-foot"><div class="statusline"><span class="statusdot ${state.store.demo?'demo':''}"></span>${state.store.demo?'ローカルプレビュー':'Firebase 接続済み'}</div><span>管理者 · v0.1.5</span>${state.store.demo?'':button('ログアウト','logout','tiny')}</div></aside>
+  app.innerHTML=`<div class="shell"><aside class="sidebar">${brand()}<div class="side-title">コンサート ${button('＋','new-event','tiny','aria-label="公演を登録"')}</div><nav class="navlist">${state.events.map(x=>`<button class="navitem ${x.id===state.eventId&&state.tab!=='venues'?'active':''}" data-action="event" data-id="${esc(x.id)}"><b>${esc(x.title)}</b><small>${esc(x.artist)} · ${x.dates.length}公演</small></button>`).join('')||'<p class="caption">登録済み公演はありません</p>'}</nav>${button('会場管理','venues','navlink '+(state.tab==='venues'?'active':''))}<div class="sidebar-foot"><div class="statusline"><span class="statusdot ${state.store.demo?'demo':''}"></span>${state.store.demo?'ローカルプレビュー':'Firebase 接続済み'}</div><span>管理者 · v0.1.6</span>${state.store.demo?'':button('ログアウト','logout','tiny')}</div></aside>
   <main class="main"><div class="topline"><div><p class="breadcrumb">${state.tab==='venues'?'設定 / 会場':'コンサート / 管理画面'}</p><h1>${state.tab==='venues'?'会場管理':esc(e?.title||'コンサート管理')}</h1>${e&&state.tab!=='venues'?`<p class="date-caption">${esc(e.artist)} · ${esc(v?.name||'未設定')} · ${e.dates.length}公演</p>`:''}</div><div class="actions">${e&&state.tab!=='venues'?`${button(e.formOpen?'受付中':'受付停止中','toggle-open',e.formOpen?'':'ghost')}${button('回答URL','copy-link','primary')}`:''}</div></div>
   ${state.store.demo?'<div class="notice">ローカルプレビューです。サンプル座席データは架空で、Firebase未接続です。実際の回答の共有はできません。</div>':''}
   ${state.tab==='venues'?venuesView():e&&v?`<nav class="tabs">${[['map','座席マップ'],['responses','回答一覧'],['settings','公演設定']].map(([k,t])=>button(t,'tab',state.tab===k?'active':'',`data-tab="${k}"`)).join('')}</nav>${state.tab==='responses'?responsesView():state.tab==='settings'?settingsView():mapView()}`:`<section class="panel empty"><h2>公演を登録しましょう</h2><p>会場と公演日を登録すると座席マップを作成できます。</p><div class="actions" style="justify-content:center;margin-top:16px">${button('会場を登録','new-venue')}${button('公演を登録','new-event','primary')}</div></section>`}
   </main></div>`;
+  const newArea=$('.map-area');if(scroll&&newArea){newArea.scrollLeft=scroll.left;newArea.scrollTop=scroll.top;}
   setupMapClicks();
 }
 function formURL(){const url=new URL(location.href);url.search='';url.hash='';url.searchParams.set('form',state.eventId);return url.toString();}
@@ -158,7 +214,7 @@ function editGrid(){
 }
 function editBlock(name){
   const b=layout().blocks.find(x=>x.name===name);if(!b){toast('ブロックを選択してください');return;}
-  openModal(name+' ブロック調整',`<p class="caption">現在の回答最大値：${b.observedRows}列・${b.observedSeats}番。未回答の座席自体は描画されません。</p><div class="grid2">${field('列数','rows',b.rows,'number',`required min="${Math.max(1,b.observedRows)}" max="200"`)}${field('番号数','seats',b.seats,'number',`required min="${Math.max(1,b.observedSeats)}" max="300"`)}${field('左位置（表示単位）','x',b.x.toFixed(2),'number','min="0" step="0.01" required')}${field('前位置（表示単位）','y',b.y.toFixed(2),'number','min="0" step="0.01" required')}</div>`,async fd=>{const e=current();const o=Object.fromEntries([...fd].map(([k,v])=>[k,Number(v)]));await saveEvent({...e,overrides:{...e.overrides,[b.name]:o}});toast('ブロックを調整しました');});
+  openModal(name+' ブロック調整',`<p class="caption">現在の回答最大値：${b.observedRows}列・${b.observedSeats}番。未回答の座席自体は描画されません。</p><div class="grid2">${field('列数','rows',b.rows,'number',`required min="${Math.max(1,b.observedRows)}" max="200"`)}${field('番号数','seats',b.seats,'number',`required min="${Math.max(1,b.observedSeats)}" max="300"`)}${field('左位置（表示単位）','x',b.x.toFixed(2),'number','min="0" step="0.01" required')}${field('前位置（表示単位）','y',b.y.toFixed(2),'number','min="0" step="0.01" required')}</div>${selectField('回転（時計回り）','rotation',[0,90,180,270].map(n=>opt(String(n),n+'°',String(b.rotation))).join(''))}`,async fd=>{const e=current();const o=Object.fromEntries([...fd].map(([k,v])=>[k,Number(v)]));if(!Number.isFinite(o.x)||!Number.isFinite(o.y)||o.x<0||o.y<0)throw Error('位置は0以上の数値で入力してください');const old=editor?.overrides||e.overrides||{},next={...old,[b.name]:{...old[b.name],...o}};if(editor){updateDraft(next);toast('仮配置を更新しました');}else{await state.store.putLayout(e.id,next);state.events=state.events.map(x=>x.id===e.id?{...x,overrides:next}:x);render();toast('ブロックを調整しました');}});
 }
 async function importCSV(file){
   if(!file)return;
@@ -178,14 +234,62 @@ function exportImage(){
 }
 function setupMapClicks(){
   const svg=$('#seatmap');if(!svg)return;
-  svg.addEventListener('click',e=>{
-    const block=e.target.closest('[data-block]');if(block)editBlock(block.dataset.block);
-    const rect=e.target.closest('[data-seat]');if(rect){const [b,r,s]=rect.dataset.seat.split('|');toast(b+'・'+r+'列 '+s+'番');}
+  if(!editor){
+    svg.addEventListener('click',e=>{
+      const rect=e.target.closest('[data-seat]');if(rect){const [b,r,s]=rect.dataset.seat.split('|');toast(b+'・'+r+'列 '+s+'番');return;}
+      const block=e.target.closest('[data-block]');if(block)editBlock(block.dataset.block);
+    });return;
+  }
+  let drag=null;
+  const point=e=>{const matrix=svg.getScreenCTM();if(!matrix)return null;const p=svg.createSVGPoint();p.x=e.clientX;p.y=e.clientY;return p.matrixTransform(matrix.inverse());};
+  svg.addEventListener('pointerdown',e=>{
+    if(layoutSaving||editor.pan||drag||e.button!==0||!e.isPrimary)return;
+    const el=e.target.closest('[data-block]');if(!el)return;
+    const name=el.dataset.block,p=point(e);if(!p)return;
+    const toggle=editor.multi||e.shiftKey||e.ctrlKey||e.metaKey,wasSelected=editor.selected.has(name);
+    const names=wasSelected?[...editor.selected]:toggle?[...editor.selected,name]:[name];
+    const blocks=layout().blocks.filter(b=>names.includes(b.name));
+    const elements=[...svg.querySelectorAll('[data-block]')].filter(g=>names.includes(g.dataset.block));
+    drag={id:e.pointerId,name,toggle,wasSelected,names,blocks,elements,p,clientX:e.clientX,clientY:e.clientY,moved:false,dx:0,dy:0};
+    svg.setPointerCapture(e.pointerId);e.preventDefault();
   });
+  svg.addEventListener('pointermove',e=>{
+    if(!drag||drag.id!==e.pointerId)return;
+    if(!drag.moved&&Math.hypot(e.clientX-drag.clientX,e.clientY-drag.clientY)<4)return;
+    const p=point(e);if(!p)return;
+    drag.moved=true;Object.assign(drag,clampMove(drag.blocks,p.x-drag.p.x,p.y-drag.p.y));
+    for(const el of drag.elements)el.setAttribute('transform',`translate(${drag.dx} ${drag.dy})`);
+  });
+  const finish=(e,cancel=false)=>{
+    if(!drag||drag.id!==e.pointerId)return;
+    const d=drag;drag=null;
+    if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);
+    if(cancel){for(const el of d.elements)el.removeAttribute('transform');return;}
+    if(d.moved){editor.selected=new Set(d.names);updateDraft(moveBlocks(editor.overrides,d.blocks,d.dx,d.dy));}
+    else selectBlock(d.name,d.toggle);
+  };
+  svg.addEventListener('pointerup',e=>finish(e));
+  svg.addEventListener('pointercancel',e=>finish(e,true));
+  svg.addEventListener('lostpointercapture',e=>finish(e,true));
 }
 async function doAction(action,el){
   const e=current();
+  if(layoutSaving)return;
+  if(editor&&['event','tab','venues','new-venue','new-event','logout','toggle-open','copy-link','reload'].includes(action)){
+    if(action==='tab'&&el.dataset.tab==='map')return;
+    if(!discardLayout())return;render();
+  }
   switch(action){
+    case'start-layout':beginLayout();break;
+    case'save-layout':await commitLayout();break;
+    case'cancel-layout':if(discardLayout()){render();toast('配置編集を終了しました');}break;
+    case'select-all':if(editor){editor.selected=new Set(layout().blocks.map(b=>b.name));render();}break;
+    case'clear-selection':if(editor){editor.selected.clear();render();}break;
+    case'nudge-blocks':if(editor)updateDraft(moveBlocks(editor.overrides,selectedBlocks(),Number(el.dataset.dx)*venue().seatWidth,Number(el.dataset.dy)*venue().rowPitch));break;
+    case'rotate-blocks':if(editor)updateDraft(rotateBlocks(editor.overrides,selectedBlocks(),Number(el.dataset.angle)));break;
+    case'align-blocks':if(editor){const k=el.dataset.kind;updateDraft(alignBlocks(editor.overrides,selectedBlocks(),k,k==='vertical'?venue().rowGap:venue().gap));}break;
+    case'edit-selected':if(editor&&editor.selected.size===1)editBlock([...editor.selected][0]);break;
+    case'reset-placement':if(editor&&confirm('位置と回転を自動配置に戻しますか？'))updateDraft(resetPlacement(editor.overrides));break;
     case'close':modal.close();break;
     case'event':await changeEvent(el.dataset.id);break;
     case'tab':state.tab=el.dataset.tab;state.page=1;render();break;
@@ -210,14 +314,14 @@ async function doAction(action,el){
     case'edit-grid':editGrid();break;
     case'fix-grid':{const fixed=layout().effective;await saveEvent({...e,grid:normalizeGrid(fixed)});toast('現在の範囲・基本サイズを固定しました');break;}
     case'edit-block':editBlock($('#block-select').value);break;
-    case'reset-blocks':if(confirm('すべてのブロック調整を解除しますか？'))await saveEvent({...e,overrides:{}});break;
+    case'reset-blocks':if(confirm('すべてのブロック調整（サイズ・位置・回転）を解除しますか？')){await state.store.putLayout(e.id,{});state.events=state.events.map(x=>x.id===e.id?{...x,overrides:{}}:x);render();}break;
     case'login':{el.disabled=true;el.textContent='Google認証中…';try{await state.store.signIn();}catch(err){console.error(err);login(null,false,err);}finally{if(el.isConnected){el.disabled=false;el.textContent='Googleでログイン';}}break;}
     case'restart':location.reload();break;
     case'logout':await state.store.signOut();break;
   }
 }
 document.addEventListener('click',e=>{const el=e.target.closest('[data-action]');if(el)doAction(el.dataset.action,el).catch(fail);});
-document.addEventListener('change',e=>{const id=e.target.id;if(id==='date-filter'){state.date=e.target.value;state.page=1;render();}if(id==='channel-filter'){state.channel=e.target.value;state.page=1;render();}if(id==='guides-toggle'){state.guides=e.target.checked;render();}if(id==='missing-guides-toggle'){state.missingGuides=e.target.checked;render();}if(id==='zoom-select'){state.zoom=Number(e.target.value);render();}if(id==='file-input'){importCSV(e.target.files[0]).catch(fail);e.target.value='';}});
+document.addEventListener('change',e=>{const id=e.target.id;if(layoutSaving)return;if(id==='layout-pan'&&editor){editor.pan=e.target.checked;render();}if(id==='multi-select'&&editor){editor.multi=e.target.checked;render();}if(id==='layout-block-select'&&editor&&e.target.value){selectBlock(e.target.value,editor.multi);}if(id==='date-filter'){state.date=e.target.value;state.page=1;render();}if(id==='channel-filter'){state.channel=e.target.value;state.page=1;render();}if(id==='guides-toggle'){state.guides=e.target.checked;render();}if(id==='missing-guides-toggle'){state.missingGuides=e.target.checked;render();}if(id==='zoom-select'){state.zoom=Number(e.target.value);render();}if(id==='file-input'){importCSV(e.target.files[0]).catch(fail);e.target.value='';}});
 document.addEventListener('input',e=>{if(e.target.id==='response-search'){state.search=e.target.value;state.page=1;const pos=e.target.selectionStart;render();const i=$('#response-search');i.focus();i.setSelectionRange(pos,pos);}});
 function login(user,allowed,error=null){
   app.innerHTML=`<div class="login"><section class="panel">${brand()}<h1>管理者ログイン</h1><p>${user&&!allowed?'このアカウントには管理者権限がありません。FirebaseのadminsコレクションにUIDを登録し、メール確認済みのGoogleアカウントでログインしてください。':'Googleアカウントでログインしてください。'}</p>${error?`<div class="connection-detail" role="alert"><b>${esc(error.code||'ログインエラー')}</b><br>${esc(errorHint(error))}<br>${esc(error.message||'')}</div>`:''}${user?`<p>UID: ${esc(user.uid)}</p><div class="stack">${button('権限を再確認','restart','primary')}${button('ログアウト','logout')}</div>`:`<div class="stack">${button('Googleでログイン','login','primary')}</div>`}</section></div>`;
@@ -236,7 +340,7 @@ async function startup(){
     state.store=await createStore({onPhase:showLoading});
     const form=new URL(location.href).searchParams.get('form');
     if(form!==null){if(!/^[a-zA-Z0-9-]{1,64}$/.test(form)){app.innerHTML='<main class="loading">無効なURLです。</main>';return;}await publicForm(form);return;}
-    const resetSession=()=>{state.authEpoch++;responseLoad++;state.events=[];state.venues=[];state.responses=[];state.eventId='';};
+    const resetSession=()=>{editor=null;layoutSaving=false;state.authEpoch++;responseLoad++;state.events=[];state.venues=[];state.responses=[];state.eventId='';};
     state.store.authState(async(user,allowed)=>{
       resetSession();state.user=user;
       if(!allowed){login(user,allowed);return;}
@@ -246,4 +350,5 @@ async function startup(){
     },{onPhase:showLoading,onError:(err,user)=>{resetSession();state.user=user;showFailure(err,user);}});
   }catch(err){showFailure(err,null,'初期化に失敗しました');}
 }
+if(typeof window!=='undefined')window.addEventListener('beforeunload',e=>{if(editor?.dirty){e.preventDefault();e.returnValue='';}});
 startup();

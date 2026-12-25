@@ -15,7 +15,10 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   globalThis.location={href:'https://example.github.io/diamond-stage/'};
   const mock=()=>({innerHTML:'',textContent:'',classList:{add(){},remove(){}}});
   const app=mock(),modal={...mock(),open:false,showModal(){this.open=true;}},body=mock(),toast=mock(),listeners={},form={};
-  globalThis.document={querySelector(s){return {'#app':app,'#modal':modal,'#modal-body':body,'#toast':toast,'#modal-form':form}[s]||null;},addEventListener(k,fn){listeners[k]=fn;}};
+  const svgListeners={},groups=['A1','B3','C19'].map(block=>({dataset:{block},attrs:{},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}}));
+  const svg={addEventListener(k,fn){svgListeners[k]=fn;},getScreenCTM(){return {inverse(){return {};}};},createSVGPoint(){return {matrixTransform(){return {x:this.x,y:this.y};}};},querySelectorAll(){return groups;},setPointerCapture(){},hasPointerCapture(){return true;},releasePointerCapture(){}};
+  globalThis.confirm=()=>true;
+  globalThis.document={querySelector(s){return {'#app':app,'#modal':modal,'#modal-body':body,'#toast':toast,'#modal-form':form,'#seatmap':svg}[s]||null;},addEventListener(k,fn){listeners[k]=fn;}};
   // Never load the developer's configured Firebase project during a smoke test.
   const temp=await mkdtemp(join(tmpdir(),'diamond-stage-smoke-'));
   try {
@@ -53,6 +56,48 @@ test('admin screen renders blank gaps, optional guides, modes, filtering and zoo
   assert.match(app.innerHTML,/style="width:300%;/);
   listeners.change({target:{id:'guides-toggle',checked:false}});
   assert.match(app.innerHTML,/data-seat="A1\|1\|1"/);
+  const act=(action,data={})=>listeners.click({target:{closest:()=>({dataset:{action,...data}})}});
+  const persisted=()=>JSON.parse(data.get('diamond-stage-v010-local'));
+  const initialStore=persisted();
+  act('start-layout');
+  assert.match(app.innerHTML,/配置編集モード/);
+  assert.match(app.innerHTML,/data-slot="B3"/); // All observed blocks are editable despite a date filter.
+  listeners.change({target:{id:'layout-block-select',value:'A1'}});
+  assert.match(app.innerHTML,/data-slot="A1" data-observed="true" data-rotation="0" data-selected="true"/);
+  listeners.change({target:{id:'multi-select',checked:true}});
+  listeners.change({target:{id:'layout-block-select',value:'B3'}});
+  assert.match(app.innerHTML,/2個選択/);
+  const pointer=(x,y)=>({pointerId:1,button:0,isPrimary:true,clientX:x,clientY:y,target:{closest:()=>groups[0]},preventDefault(){}});
+  svgListeners.pointerdown(pointer(1,1));
+  svgListeners.pointermove(pointer(8,11));
+  assert.equal(groups[0].attrs.transform,'translate(7 10)');
+  assert.equal(groups[1].attrs.transform,'translate(7 10)');
+  assert.equal(groups[2].attrs.transform,undefined);
+  svgListeners.pointerup(pointer(8,11));
+  act('rotate-blocks',{angle:'90'});
+  assert.match(app.innerHTML,/data-slot="A1" data-observed="true" data-rotation="90"/);
+  assert.match(app.innerHTML,/data-slot="B3" data-observed="true" data-rotation="90"/);
+  assert.deepEqual(persisted(),initialStore); // Draft must never write.
+  act('cancel-layout');
+  assert.doesNotMatch(app.innerHTML,/配置編集モード/);
+  assert.match(app.innerHTML,/data-slot="A1" data-observed="true" data-rotation="0"/);
+  assert.deepEqual(persisted(),initialStore);
+  act('start-layout');
+  act('select-all');
+  act('rotate-blocks',{angle:'90'});
+  act('align-blocks',{kind:'horizontal'});
+  act('save-layout');
+  for(let i=0;i<20&&app.innerHTML.includes('配置編集モード');i++)await new Promise(r=>setTimeout(r,5));
+  assert.doesNotMatch(app.innerHTML,/配置編集モード/);
+  const saved=persisted();assert.deepEqual(saved.responses,initialStore.responses);
+  assert.deepEqual(saved.events[0].shapes,initialStore.events[0].shapes);
+  assert.deepEqual(saved.events[0].grid,initialStore.events[0].grid);
+  assert.equal(Object.keys(saved.events[0].overrides).length,3);
+  assert.equal(saved.events[0].overrides.A1.rotation,90);
+  assert.equal(saved.events[0].overrides.B3.rotation,90);
+  assert.equal(saved.events[0].overrides.C19.rotation,90);
+  assert.equal(saved.events[0].overrides.A1.y,saved.events[0].overrides.B3.y);
+  assert.equal((app.innerHTML.match(/data-seat="/g)||[]).length,2);
   const copy={dataset:{action:'copy-link'}};
   listeners.click({target:{closest:()=>copy}});
   assert.match(body.innerHTML,/https:\/\/example\.github\.io\/diamond-stage\/\?form=t/);

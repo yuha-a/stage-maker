@@ -78,3 +78,26 @@ test('legacy spacing and manually saved block positions remain usable without ph
   const b=g.layout.blocks[0];assert.equal(b.x,15);assert.equal(b.y,12);assert.equal(b.w,8*.6);assert.equal(g.venue.gap,2);
   assert.equal(seatRects([r('A1',3,4)],g.layout,g.venue).length,1);
 });
+
+test('rotating a block rotates seat locations and preserves every actual response',()=>{
+  const rs=[r('A1',1,1),r('A1',3,4)];
+  const expected={
+    0:[[10,20,.5,1],[11.5,22,.5,1]],
+    90:[[12,20,1,.5],[10,21.5,1,.5]],
+    180:[[11.5,22,.5,1],[10,20,.5,1]],
+    270:[[10,21.5,1,.5],[12,20,1,.5]]
+  };
+  for(const rotation of [0,90,180,270]){
+    const l=layoutBlocks(rs,venue,{A1:{x:10,y:20,rotation}});
+    const b=l.blocks[0];assert.equal(b.displayW,rotation%180?3:2);assert.equal(b.displayH,rotation%180?2:3);
+    assert.deepEqual(seatRects(rs,l,venue).map(s=>[s.x,s.y,s.w,s.h]),expected[rotation]);
+    assert.deepEqual(seatRects(rs,l,venue).map(s=>[s.row,s.seat]),[[1,1],[3,4]]);
+  }
+  assert.equal(layoutBlocks(rs,venue,{A1:{rotation:45}}).blocks[0].rotation,0);
+});
+test('manual rotated extent includes rotated blocks beyond the original grid',()=>{
+  const rs=[r('A1',15,12)];
+  const a=autoLayout(rs,{name:'TEST'},{A1:{x:100,y:100,rotation:90}});
+  const b=a.layout.blocks[0];assert.ok(a.venue.width>=b.x+b.displayW);assert.ok(a.venue.depth>=b.y+b.displayH);
+  assert.equal(b.displayW,15*.8);assert.equal(b.displayH,12*.5);
+});
