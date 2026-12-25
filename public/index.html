@@ -3,12 +3,22 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#f7f8fb"><title>diamond-stage</title>
-<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./style.css?v=0.1.2">
 </head>
 <body>
-<div id="app"><main class="loading">diamond-stage を起動しています…</main></div>
+<div id="app"><main id="boot-placeholder" class="loading">diamond-stage を起動しています…</main></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <dialog id="modal"><div id="modal-body"></div></dialog>
-<script type="module" src="./app.js"></script>
+<script>
+(function(){
+  function bootFailure(){
+    const pending=document.getElementById('boot-placeholder');if(!pending)return;
+    pending.textContent='アプリのファイルを読み込めませんでした。再読み込みしても改善しない場合は、GitHub Pagesの配信先と公開ファイルを確認してください。';
+  }
+  window.addEventListener('error',bootFailure,true);
+  setTimeout(bootFailure,22000);
+})();
+</script>
+<script type="module" src="./app.js?v=0.1.2"></script>
 </body>
 </html>

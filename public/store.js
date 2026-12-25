@@ -1,13 +1,21 @@
-import {firebaseConfig,appCheckSiteKey} from './firebase-config.js';
-import {uid} from './core.js';
+import * as configModule from './firebase-config.js?v=0.1.2';
+const firebaseConfig=configModule.firebaseConfig||{};
+const appCheckSiteKey=configModule.appCheckSiteKey||'';
+import {uid} from './core.js?v=0.1.2';
 const KEY='diamond-stage-v010-local';
-export const configured=Boolean(firebaseConfig.apiKey&&firebaseConfig.projectId&&firebaseConfig.appId);
+const required=['apiKey','authDomain','projectId','appId'];
+const missing=required.filter(k=>typeof firebaseConfig[k]!=='string'||!firebaseConfig[k].trim());
+export const configured=missing.length===0;
+export function withTimeout(promise,label,ms=18000){
+  let timer;
+  const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{const error=new Error(label+'に時間がかかっています。通信状況とFirebase設定を確認してください。');error.code='stage/timeout';reject(error);},ms);});
+  return Promise.race([Promise.resolve(promise),timeout]).finally(()=>clearTimeout(timer));
+}
 const wait=()=>Promise.resolve();
 export function sample(){
   const venue={id:'sample-venue',name:'サンプルアリーナ（架空）',width:52,depth:43,columns:6,gap:2.4,rowGap:2.1,seatWidth:.53,rowPitch:.82,front:7};
   const dates=['2027-01-09','2027-01-10'];
-  const sampleOverrides=Object.fromEntries(['B','C'].flatMap(prefix=>[1,2,5,6].map(c=>[prefix+c,{x:Math.round((2.51+(c-1)*8.23)*100)/100}])));
-  const event={id:'sample-event',artist:'DEMO ARTIST',title:'DIAMOND LIVE 2027',venueId:venue.id,dates,formOpen:true,overrides:sampleOverrides,shapes:[{id:'stage-a',type:'main',label:'メインステージ（仮）',x:10,y:1,w:32,h:4,rotation:0}]};
+  const event={id:'sample-event',artist:'DEMO ARTIST',title:'DIAMOND LIVE 2027',venueId:venue.id,dates,formOpen:true,grid:{mode:"numbered",blockRows:4,blockCols:6,seatRows:8,seatCols:11,leftMargin:2.51},overrides:{},shapes:[{id:'stage-a',type:'main',label:'メインステージ（仮）',x:10,y:1,w:32,h:4,rotation:0}]};
   const responses=[];const channels=['FC1次','FC2次','カラモバ1次','カラモバ2次',''];
   for(let b=0;b<4;b++)for(let c=1;c<=6;c++){
     if((b===1||b===2)&&(c===3||c===4))continue;
@@ -21,7 +29,10 @@ export function sample(){
   }
   return {venues:[venue],events:[event],responses:{[event.id]:responses}};
 }
-export async function createStore(){
+export async function createStore({onPhase=()=>{}}={}){
+  if(!configModule.firebaseConfig||(!configured&&missing.length<required.length)){
+    const error=new Error('firebase-config.js の未設定項目：'+missing.join(', '));error.code='stage/config';throw error;
+  }
   if(!configured){
     let db;try{db=JSON.parse(localStorage.getItem(KEY)||'null')||sample();}catch{db=sample();}
     const read=()=>{try{db=JSON.parse(localStorage.getItem(KEY)||'null')||db;}catch{}return db;};
@@ -38,24 +49,40 @@ export async function createStore(){
     };
   }
   const base='https://www.gstatic.com/firebasejs/10.12.5/';
-  const [a,auth,f]=await Promise.all([import(base+'firebase-app.js'),import(base+'firebase-auth.js'),import(base+'firebase-firestore.js')]);
+  onPhase('Firebase SDKを読み込んでいます','Firebaseのライブラリを取得しています。');
+  const [a,auth,f]=await withTimeout(Promise.all([import(base+'firebase-app.js'),import(base+'firebase-auth.js'),import(base+'firebase-firestore.js')]),'Firebase SDKの読み込み',20000);
   const app=a.initializeApp(firebaseConfig);
-  if(appCheckSiteKey){const ac=await import(base+'firebase-app-check.js');ac.initializeAppCheck(app,{provider:new ac.ReCaptchaEnterpriseProvider(appCheckSiteKey),isTokenAutoRefreshEnabled:true});}
+  if(appCheckSiteKey){onPhase('App Checkを初期化しています','公開ドメインの設定を確認しています。');const ac=await withTimeout(import(base+'firebase-app-check.js'),'App Checkの読み込み',20000);ac.initializeAppCheck(app,{provider:new ac.ReCaptchaEnterpriseProvider(appCheckSiteKey),isTokenAutoRefreshEnabled:true});}
   const au=auth.getAuth(app), db=f.getFirestore(app);
   const doc=(...p)=>f.doc(db,...p), collection=(...p)=>f.collection(db,...p);
-  const readList=async(...p)=>(await f.getDocs(collection(...p))).docs.map(d=>({...d.data(),id:d.id}));
+  const readList=async(...p)=>(await withTimeout(f.getDocsFromServer(collection(...p)),'Firestoreのデータ読み込み')).docs.map(d=>({...d.data(),id:d.id}));
   const omitId=o=>{const {id,...rest}=o;return rest;};
   const set=async(p,value)=>f.setDoc(doc(...p),omitId(value));
   return {demo:false,
-    authState:cb=>auth.onAuthStateChanged(au,async user=>{let allowed=false;try{if(user)allowed=(await f.getDoc(doc('admins',user.uid))).exists();}catch(e){console.error(e);}cb(user,allowed);}),
+    authState:(cb,{onPhase=()=>{},onError=()=>{}}={})=>{
+      let ticket=0,active=true;
+      onPhase('ログイン状態を確認しています','Google認証のセッションを確認しています。');
+      const first=setTimeout(()=>{if(active){const err=new Error('Google認証の状態確認に時間がかかっています。');err.code='stage/timeout';onError(err,au.currentUser);}},20000);
+      const unsubscribe=auth.onAuthStateChanged(au,async user=>{
+        clearTimeout(first);const seq=++ticket;
+        if(!active)return;
+        if(!user){cb(null,false);return;}
+        onPhase('管理者権限を確認しています','Firestoreのadminsコレクションを確認しています。');
+        try{
+          const snap=await withTimeout(f.getDocFromServer(doc('admins',user.uid)),'管理者権限の確認');
+          if(active&&seq===ticket)cb(user,snap.exists()&&user.emailVerified===true);
+        }catch(err){if(active&&seq===ticket)onError(err,user);}
+      },err=>{clearTimeout(first);if(active)onError(err,au.currentUser);});
+      return ()=>{active=false;clearTimeout(first);unsubscribe();};
+    },
     signIn:()=>auth.signInWithPopup(au,new auth.GoogleAuthProvider()),signOut:()=>auth.signOut(au),
     listVenues:()=>readList('venues'),listEvents:()=>readList('concerts'),
     putVenue:v=>set(['venues',v.id],v),
-    putEvent:async e=>{const vs=await f.getDoc(doc('venues',e.venueId));const batch=f.writeBatch(db);batch.set(doc('concerts',e.id),omitId(e));batch.set(doc('publicForms',e.id),{artist:e.artist,title:e.title,venue:vs.data()?.name||'',dates:e.dates,open:e.formOpen});await batch.commit();},
+    putEvent:async e=>{const vs=await withTimeout(f.getDocFromServer(doc('venues',e.venueId)),'会場情報の読み込み');const batch=f.writeBatch(db);batch.set(doc('concerts',e.id),omitId(e));batch.set(doc('publicForms',e.id),{artist:e.artist,title:e.title,venue:vs.data()?.name||'',dates:e.dates,open:e.formOpen});await batch.commit();},
     listResponses:id=>readList('concerts',id,'responses'),
     putResponses:async(id,rs)=>{for(let i=0;i<rs.length;i+=400){const batch=f.writeBatch(db);for(const r of rs.slice(i,i+400))batch.set(doc('concerts',id,'responses',r.id),{...omitId(r),createdAt:r.createdAt||Date.now()});await batch.commit();}},
     deleteResponse:(id,rid)=>f.deleteDoc(doc('concerts',id,'responses',rid)),
-    getForm:async id=>{const d=await f.getDoc(doc('publicForms',id));return d.exists()?d.data():null;},
+    getForm:async id=>{try{const d=await withTimeout(f.getDocFromServer(doc('publicForms',id)),'回答フォームの読み込み');return d.exists()?d.data():null;}catch(e){if(e.code==='permission-denied')return null;throw e;}},
     submit:(id,r)=>f.setDoc(doc('concerts',id,'responses',uid()),{...r,createdAt:f.serverTimestamp()})
   };
 }
